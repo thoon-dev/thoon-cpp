@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
-project(thoon_sdk VERSION 0.1.0 LANGUAGES CXX)
+project(thoon_sdk
+  VERSION 0.1.0
+  DESCRIPTION "Header-only zero-dependency Thoon update, changelog, and Crash Guard SDK for C++17"
+  HOMEPAGE_URL "https://docs.thoon.dev"
+  LANGUAGES CXX
+)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

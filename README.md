@@ -1,6 +1,6 @@
 # Thoon SDK for C++
 
-Update checks, verified downloads, changelogs, and Crash Guard reports for C++17 apps published with [Thoon](https://docs.thoon.dev). Headers only. The core header has zero external dependencies.
+Update checks, verified downloads, changelogs, and Crash Guard reports for C++17 desktop apps, CLIs, and embedded systems published with [Thoon](https://thoon.dev). Header-only with zero external runtime dependencies in the core header.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. There is no tagged version yet.
@@ -72,9 +72,9 @@ ctest --test-dir build --output-on-failure
 
 ## Other languages
 
-[TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java)
+[TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java)
 
-[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Thoon](https://thoon.dev) · [Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 
