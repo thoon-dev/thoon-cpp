@@ -3,6 +3,11 @@
 // Optional Qt Network transport adapter for thoon::Client.
 // Guarded so including this header without Qt enabled is a safe no-op.
 // Enable by compiling with -DTHOON_WITH_QT (or linking Qt::Network which defines QT_NETWORK_LIB).
+//
+// Caveat: This adapter uses a nested QEventLoop to bridge Qt's asynchronous QNetworkReply
+// into thoon::HttpTransport's synchronous interface. Avoid invoking it from re-entrant UI
+// event handlers, modal dialogs, or application shutdown paths; prefer running Thoon calls
+// on a worker thread or integrating QNetworkAccessManager directly for fully async UI code.
 
 #if defined(THOON_WITH_QT) || defined(QT_NETWORK_LIB)
 
@@ -14,33 +19,51 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QUrl>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace thoon::qt {
 
-inline HttpTransport make_transport(QNetworkAccessManager& manager) {
-  return [&manager](const HttpRequest& req) -> HttpResponse {
+namespace detail {
+
+struct ReplyDeleter {
+  void operator()(QNetworkReply* reply) const noexcept {
+    if (reply) reply->deleteLater();
+  }
+};
+
+}  // namespace detail
+
+inline HttpTransport make_transport(QNetworkAccessManager& manager,
+                                    int default_transfer_timeout_ms = 10000) {
+  return [&manager, default_transfer_timeout_ms](const HttpRequest& req) -> HttpResponse {
     QNetworkRequest qreq(QUrl(QString::fromStdString(req.url)));
     qreq.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                      QNetworkRequest::NoLessSafeRedirectPolicy);
+                      QNetworkRequest::ManualRedirectPolicy);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    const int timeout_ms =
+        req.timeout_seconds > 0 ? req.timeout_seconds * 1000 : default_transfer_timeout_ms;
+    if (timeout_ms > 0) qreq.setTransferTimeout(timeout_ms);
+#endif
     for (const auto& [k, v] : req.headers) {
       qreq.setRawHeader(QByteArray::fromStdString(k), QByteArray::fromStdString(v));
     }
 
-    QNetworkReply* reply = nullptr;
+    const qsizetype body_size = static_cast<qsizetype>(req.body.size());
+    std::unique_ptr<QNetworkReply, detail::ReplyDeleter> reply;
     if (req.method == "POST") {
-      QByteArray body(req.body.data(), static_cast<int>(req.body.size()));
-      reply = manager.post(qreq, body);
+      QByteArray body(req.body.data(), body_size);
+      reply.reset(manager.post(qreq, body));
     } else if (req.method == "GET") {
-      reply = manager.get(qreq);
+      reply.reset(manager.get(qreq));
     } else {
-      QByteArray body(req.body.data(), static_cast<int>(req.body.size()));
-      reply = manager.sendCustomRequest(qreq, QByteArray::fromStdString(req.method), body);
+      QByteArray body(req.body.data(), body_size);
+      reply.reset(manager.sendCustomRequest(qreq, QByteArray::fromStdString(req.method), body));
     }
 
     QEventLoop loop;
-    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
     loop.exec();
 
     HttpResponse out;
@@ -54,7 +77,6 @@ inline HttpTransport make_transport(QNetworkAccessManager& manager) {
 
     const auto err = reply->error();
     const auto err_str = reply->errorString().toStdString();
-    reply->deleteLater();
     if (out.status == 0 && err != QNetworkReply::NoError) {
       throw std::runtime_error("thoon/qt: network error: " + err_str);
     }

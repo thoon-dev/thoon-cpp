@@ -5,26 +5,39 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace thoon {
 
 inline constexpr std::string_view kDefaultBaseUrl = "https://api.thoon.dev";
+inline constexpr size_t kMaxRedirects = 5;
+inline constexpr size_t kMaxJsonBytes = 1U << 20;
+inline constexpr int kDefaultMetadataTimeoutSec = 10;
+inline constexpr int kDefaultTelemetryTimeoutSec = 5;
 
 struct HttpRequest {
   std::string method;
   std::string url;
   std::vector<std::pair<std::string, std::string>> headers;
   std::string body;
+  int timeout_seconds = 0;  // 0 means transport default (unbounded for downloads).
 };
 
 struct HttpResponse {
@@ -63,91 +76,250 @@ struct ClientOptions {
   std::string license_key;
   std::string base_url = std::string(kDefaultBaseUrl);
   std::string feed_base_url;
+  int timeout_seconds = kDefaultMetadataTimeoutSec;
+};
+
+struct FeedUrls {
+  std::string base;
+  std::string generic;
+  std::string tauri;
+  std::string electron;
+  std::string sparkle;
+  std::string appcast_windows;
+  std::string changelog;
+  std::string github_releases;
 };
 
 struct Skew {
   std::string min_version;
   std::string status;
+  std::optional<bool> offered;
 };
 
 struct Asset {
+  std::string id;
   std::string platform;
   std::string arch;
   std::string kind;
+  std::string variant;
   std::string component;
   std::string file_name;
+  std::optional<uint64_t> size_bytes;
   std::string sha256;
   std::string url;
 };
 
 struct Release {
+  std::optional<std::string> release_id;
   std::string version;
-  std::string notes;
+  std::optional<std::string> channel;
+  std::optional<std::string> notes;
+  std::optional<std::string> published_at;
+  bool critical = false;
   std::vector<Asset> assets;
 };
 
-enum class UpdateStatus { UpToDate, Available, ManualUpdateRequired };
+struct ManualUpdateDetails {
+  std::optional<std::string> minimum_version;
+  std::optional<std::string> latest_version;
+  std::optional<std::string> notes;
+};
+
+enum class UpdateStatus { UpToDate, NotModified, Available, ManualUpdateRequired };
+
+struct CheckUpdateOptions {
+  std::string if_none_match;
+  std::string variant;
+  std::string component;
+  std::string os_version;
+};
 
 struct UpdateCheck {
   UpdateStatus status = UpdateStatus::UpToDate;
   std::optional<Release> release;
   std::optional<Asset> asset;
+  std::optional<std::string> etag;
   std::optional<Skew> skew;
+  std::optional<ManualUpdateDetails> manual_update;
+};
+
+struct ChangelogOptions {
+  std::string since;
+  int limit = 0;  // 0 omits parameter; otherwise clamped to [1, 100].
+  std::string cursor;
+  std::string if_none_match;
+};
+
+struct ChangelogEntry {
+  std::string id;
+  std::string version;
+  std::string channel;
+  std::optional<std::string> notes;
+  std::optional<std::string> published_at;
+  bool critical = false;
+  std::optional<std::string> url;
+};
+
+struct ChangelogPage {
+  std::string project;
+  std::string channel;
+  std::vector<ChangelogEntry> releases;
+  std::optional<std::string> next_cursor;
+  std::optional<std::string> etag;
+  bool not_modified = false;
+};
+
+struct ReportStartOptions {
+  std::string campaign;
+  std::string rollback_from_version;
+  std::string reboot_reason;
 };
 
 struct CrashReport {
   std::string error_type;
   std::string message;
   std::string signature;
+  std::string stack;
+  std::string format;
 };
 
 namespace detail {
 
+inline std::string trim(std::string_view s) {
+  size_t start = 0;
+  while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+  size_t end = s.size();
+  while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+  return std::string(s.substr(start, end - start));
+}
+
+inline std::string lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return s;
+}
+
+inline bool eq_ci(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline std::string strip_trailing_slash(std::string s) {
+  while (!s.empty() && s.back() == '/') s.pop_back();
+  return s;
+}
+
 inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 
-inline std::string sha256_hex(std::string_view input) {
-  static constexpr std::array<uint32_t, 64> K = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  };
-  std::array<uint32_t, 8> h = {
-      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  };
+// Streaming FIPS 180-4 SHA-256 (zero external dependencies, no full-payload copy).
+class Sha256 {
+ public:
+  void update(const uint8_t* data, size_t len) {
+    total_len_ += static_cast<uint64_t>(len);
+    size_t offset = 0;
+    if (buf_len_ > 0) {
+      const size_t take = std::min(static_cast<size_t>(64) - buf_len_, len);
+      std::copy(data, data + take, buf_.begin() + static_cast<std::ptrdiff_t>(buf_len_));
+      buf_len_ += take;
+      offset += take;
+      if (buf_len_ == 64) {
+        compress(buf_.data());
+        buf_len_ = 0;
+      }
+    }
+    while (offset + 64 <= len) {
+      compress(data + offset);
+      offset += 64;
+    }
+    if (offset < len) {
+      const size_t rem = len - offset;
+      std::copy(data + offset, data + len, buf_.begin());
+      buf_len_ = rem;
+    }
+  }
 
-  std::vector<uint8_t> msg(input.begin(), input.end());
-  uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8ULL;
-  msg.push_back(0x80);
-  while ((msg.size() % 64) != 56) msg.push_back(0);
-  for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xff));
+  void update(std::string_view sv) {
+    update(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+  }
 
-  std::array<uint32_t, 64> w{};
-  for (size_t offset = 0; offset < msg.size(); offset += 64) {
+  std::array<uint8_t, 32> finalize() {
+    const uint64_t bit_len = total_len_ * 8ULL;
+    buf_[buf_len_++] = 0x80;
+    if (buf_len_ > 56) {
+      std::fill(buf_.begin() + static_cast<std::ptrdiff_t>(buf_len_), buf_.end(), uint8_t{0});
+      compress(buf_.data());
+      buf_len_ = 0;
+    }
+    std::fill(buf_.begin() + static_cast<std::ptrdiff_t>(buf_len_), buf_.begin() + 56, uint8_t{0});
+    for (int i = 0; i < 8; ++i) {
+      buf_[56 + static_cast<size_t>(i)] = static_cast<uint8_t>((bit_len >> ((7 - i) * 8)) & 0xff);
+    }
+    compress(buf_.data());
+
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 8; ++i) {
+      digest[i * 4] = static_cast<uint8_t>((h_[i] >> 24) & 0xff);
+      digest[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16) & 0xff);
+      digest[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8) & 0xff);
+      digest[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xff);
+    }
+    return digest;
+  }
+
+  std::string finalize_hex() {
+    static constexpr char hex[] = "0123456789abcdef";
+    const auto d = finalize();
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : d) {
+      out.push_back(hex[b >> 4]);
+      out.push_back(hex[b & 0xf]);
+    }
+    return out;
+  }
+
+ private:
+  void compress(const uint8_t* block) {
+    static constexpr std::array<uint32_t, 64> K = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    };
+    std::array<uint32_t, 64> w{};
     for (size_t i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(msg[offset + i * 4]) << 24) |
-             (static_cast<uint32_t>(msg[offset + i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(msg[offset + i * 4 + 2]) << 8) |
-             static_cast<uint32_t>(msg[offset + i * 4 + 3]);
+      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+             static_cast<uint32_t>(block[i * 4 + 3]);
     }
     for (size_t i = 16; i < 64; ++i) {
-      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
       w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6],
+             hh = h_[7];
     for (size_t i = 0; i < 64; ++i) {
-      uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      uint32_t ch = (e & f) ^ ((~e) & g);
-      uint32_t t1 = hh + s1 + ch + K[i] + w[i];
-      uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      uint32_t t2 = s0 + maj;
+      const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t t1 = hh + s1 + ch + K[i] + w[i];
+      const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t t2 = s0 + maj;
       hh = g;
       g = f;
       f = e;
@@ -157,29 +329,52 @@ inline std::string sha256_hex(std::string_view input) {
       b = a;
       a = t1 + t2;
     }
-    h[0] += a;
-    h[1] += b;
-    h[2] += c;
-    h[3] += d;
-    h[4] += e;
-    h[5] += f;
-    h[6] += g;
-    h[7] += hh;
+    h_[0] += a;
+    h_[1] += b;
+    h_[2] += c;
+    h_[3] += d;
+    h_[4] += e;
+    h_[5] += f;
+    h_[6] += g;
+    h_[7] += hh;
   }
 
-  static constexpr char hex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(64);
-  for (uint32_t word : h) {
-    for (int shift = 28; shift >= 0; shift -= 4) out.push_back(hex[(word >> shift) & 0xf]);
+  std::array<uint32_t, 8> h_ = {
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  };
+  std::array<uint8_t, 64> buf_{};
+  size_t buf_len_ = 0;
+  uint64_t total_len_ = 0;
+};
+
+inline std::string sha256_hex(std::string_view input) {
+  Sha256 h;
+  h.update(input);
+  return h.finalize_hex();
+}
+
+inline std::string normalize_sha256(std::string_view raw) {
+  std::string s = trim(raw);
+  if (s.size() >= 7 && eq_ci(std::string_view(s).substr(0, 7), "sha256:")) {
+    s.erase(0, 7);
   }
-  return out;
+  if (s.size() != 64) {
+    throw std::runtime_error("thoon: asset is missing a valid 64-character sha256 checksum");
+  }
+  for (unsigned char c : s) {
+    if (!std::isxdigit(c)) {
+      throw std::runtime_error("thoon: asset is missing a valid 64-character sha256 checksum");
+    }
+  }
+  return lower(std::move(s));
 }
 
 /** Percent-encodes a path segment or query value. A "+" left as it is reads as a space. */
 inline std::string url_encode(std::string_view text) {
   static constexpr char digits[] = "0123456789ABCDEF";
   std::string out;
+  out.reserve(text.size());
   for (unsigned char c : text) {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
         c == '.' || c == '_' || c == '~') {
@@ -216,101 +411,516 @@ inline std::string json_escape(std::string_view input) {
   return out;
 }
 
-inline std::optional<std::string> extract_json_string(std::string_view obj, std::string_view key) {
-  std::string needle = "\"";
-  needle += key;
-  needle += "\"";
-  size_t pos = obj.find(needle);
-  if (pos == std::string_view::npos) return std::nullopt;
-  pos += needle.size();
-  while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-  if (pos >= obj.size() || obj[pos] != ':') return std::nullopt;
-  ++pos;
-  while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-  if (pos >= obj.size() || obj[pos] != '"') return std::nullopt;
-  ++pos;
-  std::string out;
-  while (pos < obj.size()) {
-    char c = obj[pos++];
-    if (c == '"') return out;
-    if (c == '\\' && pos < obj.size()) {
-      char esc = obj[pos++];
-      switch (esc) {
-        case '"': out.push_back('"'); break;
-        case '\\': out.push_back('\\'); break;
-        case 'n': out.push_back('\n'); break;
-        case 'r': out.push_back('\r'); break;
-        case 't': out.push_back('\t'); break;
-        default: out.push_back(esc); break;
+struct UrlOrigin {
+  std::string scheme;
+  std::string host;
+  uint16_t port = 0;
+
+  bool operator==(const UrlOrigin& other) const {
+    return scheme == other.scheme && host == other.host && port == other.port;
+  }
+  bool operator!=(const UrlOrigin& other) const { return !(*this == other); }
+};
+
+inline std::optional<UrlOrigin> parse_origin(std::string_view raw) {
+  std::string s = trim(raw);
+  const auto sep = s.find("://");
+  if (sep == std::string::npos) return std::nullopt;
+  std::string scheme = lower(s.substr(0, sep));
+  if (scheme != "http" && scheme != "https") return std::nullopt;
+  const auto rest = std::string_view(s).substr(sep + 3);
+  const auto auth_end = rest.find_first_of("/?#");
+  std::string_view auth = (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+  if (auth.empty()) return std::nullopt;
+  if (const auto at = auth.rfind('@'); at != std::string_view::npos) {
+    auth = auth.substr(at + 1);
+  }
+  std::string host;
+  uint16_t port = 0;
+  if (!auth.empty() && auth.front() == '[') {
+    const auto close = auth.find(']');
+    if (close == std::string_view::npos) return std::nullopt;
+    host = lower(std::string(auth.substr(1, close - 1)));
+    const auto tail = auth.substr(close + 1);
+    if (!tail.empty()) {
+      if (tail.front() != ':' || tail.size() == 1) return std::nullopt;
+      unsigned long p = 0;
+      for (char ch : tail.substr(1)) {
+        if (!std::isdigit(static_cast<unsigned char>(ch))) return std::nullopt;
+        p = p * 10 + static_cast<unsigned long>(ch - '0');
+        if (p > 65535) return std::nullopt;
       }
-    } else {
-      out.push_back(c);
+      port = static_cast<uint16_t>(p);
+    }
+  } else if (const auto colon = auth.rfind(':'); colon != std::string_view::npos) {
+    host = lower(std::string(auth.substr(0, colon)));
+    const auto ps = auth.substr(colon + 1);
+    if (ps.empty()) return std::nullopt;
+    unsigned long p = 0;
+    for (char ch : ps) {
+      if (!std::isdigit(static_cast<unsigned char>(ch))) return std::nullopt;
+      p = p * 10 + static_cast<unsigned long>(ch - '0');
+      if (p > 65535) return std::nullopt;
+    }
+    port = static_cast<uint16_t>(p);
+  } else {
+    host = lower(std::string(auth));
+  }
+  if (host.empty()) return std::nullopt;
+  if (port == 0) port = (scheme == "https") ? 443 : 80;
+  return UrlOrigin{std::move(scheme), std::move(host), port};
+}
+
+inline bool is_trusted_url(std::string_view raw) {
+  std::string s = trim(raw);
+  const auto sep = s.find("://");
+  if (sep == std::string::npos) return false;
+  const std::string scheme = lower(s.substr(0, sep));
+  const auto rest = std::string_view(s).substr(sep + 3);
+  const auto auth_end = rest.find_first_of("/?#");
+  const auto auth = (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+  if (auth.empty() || auth.find('@') != std::string_view::npos) return false;
+  if (scheme == "https") return true;
+  if (scheme == "http") {
+    const auto origin = parse_origin(s);
+    if (!origin) return false;
+    return origin->host == "localhost" || origin->host == "127.0.0.1" || origin->host == "::1";
+  }
+  return false;
+}
+
+inline std::string resolve_redirect_url(std::string_view base, std::string_view location) {
+  std::string loc = trim(location);
+  if (loc.empty()) throw std::runtime_error("thoon: empty redirect Location header");
+  if (const auto sep = loc.find("://"); sep != std::string::npos) {
+    const std::string scheme = lower(loc.substr(0, sep));
+    if (scheme != "http" && scheme != "https") {
+      throw std::runtime_error("thoon: redirect blocked (disallowed scheme: " + scheme + ")");
+    }
+    return loc;
+  }
+  if (const auto colon = loc.find(':'); colon != std::string::npos) {
+    const auto prefix = std::string_view(loc).substr(0, colon);
+    const bool looks_like_scheme =
+        !prefix.empty() && prefix.find('/') == std::string_view::npos &&
+        std::all_of(prefix.begin(), prefix.end(), [](unsigned char c) {
+          return std::isalnum(c) || c == '+' || c == '-' || c == '.';
+        });
+    if (looks_like_scheme) {
+      throw std::runtime_error("thoon: redirect blocked (disallowed scheme)");
     }
   }
-  return std::nullopt;
+  const auto sep = base.find("://");
+  if (sep == std::string_view::npos) throw std::runtime_error("thoon: invalid base URL");
+  const auto scheme = base.substr(0, sep);
+  const auto rest = base.substr(sep + 3);
+  const auto auth_end = rest.find_first_of("/?#");
+  const auto origin = std::string(scheme) + "://" +
+                      std::string(auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end));
+  if (loc.rfind("//", 0) == 0) {
+    return std::string(scheme) + ":" + loc;
+  }
+  if (loc.front() == '/') {
+    return origin + loc;
+  }
+  const auto path = (auth_end == std::string_view::npos) ? std::string_view("/") : rest.substr(auth_end);
+  const auto pq = path.find_first_of("?#");
+  const auto clean_path = (pq == std::string_view::npos) ? path : path.substr(0, pq);
+  const auto slash = clean_path.rfind('/');
+  const auto dir = (slash == std::string_view::npos) ? std::string_view("/") : clean_path.substr(0, slash + 1);
+  return origin + std::string(dir) + loc;
 }
 
-inline std::string strip_trailing_slash(std::string s) {
-  while (!s.empty() && s.back() == '/') s.pop_back();
-  return s;
+inline void strip_sensitive_headers(std::vector<std::pair<std::string, std::string>>& headers) {
+  headers.erase(std::remove_if(headers.begin(), headers.end(), [](const auto& kv) {
+                  return eq_ci(kv.first, "Authorization") || eq_ci(kv.first, "X-License-Key") ||
+                         eq_ci(kv.first, "X-Device-Id") || eq_ci(kv.first, "Cookie");
+                }),
+                headers.end());
 }
 
-inline std::string lower(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return s;
+inline std::string normalize_platform(std::string_view platform) {
+  const std::string p = lower(trim(platform));
+  if (p == "macos" || p == "osx" || p == "mac" || p == "darwin") return "darwin";
+  if (p == "win32" || p == "win64" || p == "win" || p == "windows") return "windows";
+  if (p == "linux" || p == "ios" || p == "android") return p;
+  return p;
 }
 
-inline Release parse_release(std::string_view json) {
-  auto version = extract_json_string(json, "version");
-  if (!version) throw std::runtime_error("thoon: missing version in feed");
-  Release rel;
-  rel.version = *version;
-  rel.notes = extract_json_string(json, "notes").value_or("");
+inline std::string normalize_arch(std::string_view arch) {
+  const std::string a = lower(trim(arch));
+  if (a == "arm64" || a == "arm64e" || a == "aarch64") return "aarch64";
+  if (a == "x64" || a == "amd64" || a == "x86-64" || a == "x86_64") return "x86_64";
+  if (a == "ia32" || a == "i386" || a == "i686" || a == "386" || a == "x86") return "x86";
+  if (a == "arm" || a == "armv7l" || a == "armv7") return "armv7";
+  if (a == "universal") return "universal";
+  return a;
+}
 
-  size_t pos = json.find("\"assets\"");
-  if (pos == std::string_view::npos) return rel;
-  size_t arr = json.find('[', pos);
-  if (arr == std::string_view::npos) return rel;
-  size_t depth = 0;
-  size_t obj_start = std::string_view::npos;
-  bool in_str = false;
-  bool escaped = false;
-  for (size_t i = arr + 1; i < json.size(); ++i) {
-    char c = json[i];
-    if (in_str) {
-      if (escaped) escaped = false;
-      else if (c == '\\') escaped = true;
-      else if (c == '"') in_str = false;
-      continue;
+// Minimal recursive-descent RFC 8259 JSON parser (zero external dependencies).
+namespace json {
+
+struct Value {
+  using Array = std::vector<Value>;
+  using Object = std::map<std::string, Value>;
+
+  std::variant<std::nullptr_t, bool, double, std::string, Array, Object> data = nullptr;
+
+  bool is_null() const { return std::holds_alternative<std::nullptr_t>(data); }
+  const std::string* as_string() const { return std::get_if<std::string>(&data); }
+  const bool* as_bool() const { return std::get_if<bool>(&data); }
+  const double* as_number() const { return std::get_if<double>(&data); }
+  const Array* as_array() const { return std::get_if<Array>(&data); }
+  const Object* as_object() const { return std::get_if<Object>(&data); }
+
+  const Value* get(const std::string& key) const {
+    const auto* obj = as_object();
+    if (!obj) return nullptr;
+    const auto it = obj->find(key);
+    return (it == obj->end()) ? nullptr : &it->second;
+  }
+
+  std::optional<std::string> get_string(const std::string& key) const {
+    const auto* v = get(key);
+    if (!v) return std::nullopt;
+    const auto* s = v->as_string();
+    return s ? std::optional<std::string>(*s) : std::nullopt;
+  }
+
+  std::optional<bool> get_bool(const std::string& key) const {
+    const auto* v = get(key);
+    if (!v) return std::nullopt;
+    const auto* b = v->as_bool();
+    return b ? std::optional<bool>(*b) : std::nullopt;
+  }
+
+  std::optional<uint64_t> get_u64(const std::string& key) const {
+    const auto* v = get(key);
+    if (!v) return std::nullopt;
+    const auto* n = v->as_number();
+    if (!n || *n < 0.0) return std::nullopt;
+    return static_cast<uint64_t>(*n);
+  }
+};
+
+class Parser {
+ public:
+  explicit Parser(std::string_view input) : s_(input) {}
+
+  Value parse() {
+    skip_ws();
+    Value v = parse_value(0);
+    skip_ws();
+    if (pos_ != s_.size()) throw std::runtime_error("thoon: unexpected trailing JSON token");
+    return v;
+  }
+
+ private:
+  static constexpr size_t kMaxDepth = 64;
+
+  void skip_ws() {
+    while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
+      ++pos_;
     }
-    if (c == '"') in_str = true;
-    else if (c == '{') {
-      if (depth == 0) obj_start = i;
-      ++depth;
-    } else if (c == '}') {
-      if (depth > 0) --depth;
-      if (depth == 0 && obj_start != std::string_view::npos) {
-        std::string_view obj = json.substr(obj_start, i - obj_start + 1);
-        if (auto url = extract_json_string(obj, "url")) {
-          rel.assets.push_back(Asset{
-              extract_json_string(obj, "platform").value_or("any"),
-              extract_json_string(obj, "arch").value_or("universal"),
-              extract_json_string(obj, "kind").value_or("full"),
-              extract_json_string(obj, "component").value_or("main"),
-              extract_json_string(obj, "fileName").value_or(""),
-              extract_json_string(obj, "sha256").value_or(""),
-              *url,
-          });
+  }
+
+  void expect(std::string_view tok) {
+    if (s_.substr(pos_, tok.size()) != tok) {
+      throw std::runtime_error("thoon: unexpected JSON token");
+    }
+    pos_ += tok.size();
+  }
+
+  static void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      throw std::runtime_error("thoon: invalid unicode code point");
+    }
+  }
+
+  uint16_t parse_hex4() {
+    if (pos_ + 4 > s_.size()) throw std::runtime_error("thoon: short \\u escape");
+    uint16_t val = 0;
+    for (int i = 0; i < 4; ++i) {
+      const char c = s_[pos_++];
+      uint16_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint16_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint16_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint16_t>(c - 'A' + 10);
+      else throw std::runtime_error("thoon: invalid hex digit in \\u escape");
+      val = static_cast<uint16_t>((val << 4) | d);
+    }
+    return val;
+  }
+
+  std::string parse_string() {
+    expect("\"");
+    std::string out;
+    while (pos_ < s_.size()) {
+      const unsigned char c = static_cast<unsigned char>(s_[pos_++]);
+      if (c == '"') return out;
+      if (c == '\\') {
+        if (pos_ >= s_.size()) throw std::runtime_error("thoon: unterminated JSON escape");
+        const char esc = s_[pos_++];
+        switch (esc) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'b': out.push_back('\b'); break;
+          case 'f': out.push_back('\f'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          case 'u': {
+            const uint16_t code = parse_hex4();
+            if (code >= 0xD800 && code <= 0xDBFF) {
+              if (s_.substr(pos_, 2) != "\\u") {
+                throw std::runtime_error("thoon: missing low surrogate");
+              }
+              pos_ += 2;
+              const uint16_t low = parse_hex4();
+              if (low < 0xDC00 || low > 0xDFFF) {
+                throw std::runtime_error("thoon: invalid low surrogate");
+              }
+              const uint32_t cp =
+                  0x10000U + ((static_cast<uint32_t>(code - 0xD800U) << 10) |
+                              static_cast<uint32_t>(low - 0xDC00U));
+              append_utf8(out, cp);
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+              throw std::runtime_error("thoon: unexpected low surrogate");
+            } else {
+              append_utf8(out, code);
+            }
+            break;
+          }
+          default: throw std::runtime_error("thoon: invalid JSON escape sequence");
         }
-        obj_start = std::string_view::npos;
+      } else if (c < 0x20) {
+        throw std::runtime_error("thoon: unescaped control character in JSON string");
+      } else {
+        out.push_back(static_cast<char>(c));
       }
-    } else if (c == ']' && depth == 0) {
-      break;
+    }
+    throw std::runtime_error("thoon: unterminated JSON string");
+  }
+
+  Value parse_number() {
+    const size_t start = pos_;
+    if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+    if (pos_ >= s_.size()) throw std::runtime_error("thoon: invalid JSON number");
+    if (s_[pos_] == '0') {
+      ++pos_;
+    } else if (s_[pos_] >= '1' && s_[pos_] <= '9') {
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+    } else {
+      throw std::runtime_error("thoon: invalid JSON number");
+    }
+    if (pos_ < s_.size() && s_[pos_] == '.') {
+      ++pos_;
+      const size_t frac = pos_;
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+      if (pos_ == frac) throw std::runtime_error("thoon: invalid JSON number fraction");
+    }
+    if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+      const size_t exp = pos_;
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+      if (pos_ == exp) throw std::runtime_error("thoon: invalid JSON number exponent");
+    }
+    const std::string num_str(s_.substr(start, pos_ - start));
+    char* endptr = nullptr;
+    const double val = std::strtod(num_str.c_str(), &endptr);
+    if (endptr != num_str.c_str() + num_str.size()) {
+      throw std::runtime_error("thoon: JSON number out of range");
+    }
+    return Value{val};
+  }
+
+  Value parse_array(size_t depth) {
+    expect("[");
+    skip_ws();
+    Value::Array arr;
+    if (pos_ < s_.size() && s_[pos_] == ']') {
+      ++pos_;
+      return Value{std::move(arr)};
+    }
+    for (;;) {
+      arr.push_back(parse_value(depth));
+      skip_ws();
+      if (pos_ >= s_.size()) throw std::runtime_error("thoon: unterminated JSON array");
+      if (s_[pos_] == ',') {
+        ++pos_;
+        continue;
+      }
+      if (s_[pos_] == ']') {
+        ++pos_;
+        return Value{std::move(arr)};
+      }
+      throw std::runtime_error("thoon: expected ',' or ']' in JSON array");
+    }
+  }
+
+  Value parse_object(size_t depth) {
+    expect("{");
+    skip_ws();
+    Value::Object obj;
+    if (pos_ < s_.size() && s_[pos_] == '}') {
+      ++pos_;
+      return Value{std::move(obj)};
+    }
+    for (;;) {
+      skip_ws();
+      if (pos_ >= s_.size() || s_[pos_] != '"') {
+        throw std::runtime_error("thoon: expected string key in JSON object");
+      }
+      std::string key = parse_string();
+      skip_ws();
+      expect(":");
+      Value val = parse_value(depth);
+      obj.insert_or_assign(std::move(key), std::move(val));
+      skip_ws();
+      if (pos_ >= s_.size()) throw std::runtime_error("thoon: unterminated JSON object");
+      if (s_[pos_] == ',') {
+        ++pos_;
+        continue;
+      }
+      if (s_[pos_] == '}') {
+        ++pos_;
+        return Value{std::move(obj)};
+      }
+      throw std::runtime_error("thoon: expected ',' or '}' in JSON object");
+    }
+  }
+
+  Value parse_value(size_t depth) {
+    if (depth > kMaxDepth) throw std::runtime_error("thoon: JSON nesting depth exceeded");
+    skip_ws();
+    if (pos_ >= s_.size()) throw std::runtime_error("thoon: unexpected end of JSON");
+    const char c = s_[pos_];
+    if (c == 'n') {
+      expect("null");
+      return Value{nullptr};
+    }
+    if (c == 't') {
+      expect("true");
+      return Value{true};
+    }
+    if (c == 'f') {
+      expect("false");
+      return Value{false};
+    }
+    if (c == '"') return Value{parse_string()};
+    if (c == '[') return parse_array(depth + 1);
+    if (c == '{') return parse_object(depth + 1);
+    if (c == '-' || (c >= '0' && c <= '9')) return parse_number();
+    throw std::runtime_error("thoon: unexpected character in JSON");
+  }
+
+  std::string_view s_;
+  size_t pos_ = 0;
+};
+
+inline Value parse(std::string_view input) { return Parser(input).parse(); }
+
+}  // namespace json
+
+inline Release parse_release(std::string_view text) {
+  const auto root = json::parse(text);
+  const auto version = root.get_string("version");
+  if (!version) throw std::runtime_error("thoon: missing version in feed");
+
+  Release rel;
+  rel.release_id = root.get_string("releaseId");
+  rel.version = *version;
+  rel.channel = root.get_string("channel");
+  rel.notes = root.get_string("notes");
+  rel.published_at = root.get_string("publishedAt");
+  rel.critical = root.get_bool("critical").value_or(false);
+
+  if (const auto* arr_val = root.get("assets")) {
+    if (const auto* arr = arr_val->as_array()) {
+      for (const auto& item : *arr) {
+        const auto url = item.get_string("url");
+        if (!url || !is_trusted_url(*url)) continue;
+        rel.assets.push_back(Asset{
+            item.get_string("id").value_or(""),
+            item.get_string("platform").value_or("any"),
+            item.get_string("arch").value_or("universal"),
+            item.get_string("kind").value_or("full"),
+            item.get_string("variant").value_or("default"),
+            item.get_string("component").value_or("main"),
+            item.get_string("fileName").value_or(""),
+            item.get_u64("sizeBytes"),
+            item.get_string("sha256").value_or(""),
+            *url,
+        });
+      }
     }
   }
   return rel;
+}
+
+inline ManualUpdateDetails parse_manual_update(std::string_view text) {
+  ManualUpdateDetails out;
+  try {
+    const auto root = json::parse(text);
+    const auto* err = root.get("error");
+    const auto* details = err ? err->get("details") : nullptr;
+    if (!details) return out;
+    out.minimum_version = details->get_string("minimumVersion");
+    out.latest_version = details->get_string("latestVersion");
+    out.notes = details->get_string("notes");
+  } catch (const std::exception&) {
+    // Malformed 426 bodies leave details empty.
+  }
+  return out;
+}
+
+inline ChangelogPage parse_changelog(std::string_view text) {
+  const auto root = json::parse(text);
+  ChangelogPage page;
+  page.project = root.get_string("project").value_or("");
+  page.channel = root.get_string("channel").value_or("");
+  page.next_cursor = root.get_string("nextCursor");
+  if (const auto* arr_val = root.get("releases")) {
+    if (const auto* arr = arr_val->as_array()) {
+      for (const auto& item : *arr) {
+        const auto version = item.get_string("version");
+        if (!version) continue;
+        auto url = item.get_string("url");
+        if (url && !is_trusted_url(*url)) url.reset();
+        page.releases.push_back(ChangelogEntry{
+            item.get_string("id").value_or(""),
+            *version,
+            item.get_string("channel").value_or(""),
+            item.get_string("notes"),
+            item.get_string("publishedAt"),
+            item.get_bool("critical").value_or(false),
+            std::move(url),
+        });
+      }
+    }
+  }
+  return page;
+}
+
+inline std::atomic<uint64_t>& temp_counter() {
+  static std::atomic<uint64_t> counter{0};
+  return counter;
 }
 
 }  // namespace detail
@@ -340,20 +950,27 @@ inline std::string default_arch() {
 }
 
 inline std::string sha256_hex(std::string_view data) { return detail::sha256_hex(data); }
+inline bool is_trusted_url(std::string_view url) { return detail::is_trusted_url(url); }
 
 inline std::optional<Asset> select_asset(const std::vector<Asset>& assets,
                                          std::string_view platform,
                                          std::string_view arch) {
+  const std::string target_platform = detail::normalize_platform(platform);
+  const std::string target_arch = detail::normalize_arch(arch);
   auto pick = [&](std::string_view component) -> std::optional<Asset> {
     for (const auto& a : assets) {
+      const std::string ap = detail::normalize_platform(a.platform);
       if (a.kind == "full" && a.component == component &&
-          (a.platform == platform || a.platform == "any") && a.arch == arch) {
+          (ap == target_platform || ap == "any") &&
+          detail::normalize_arch(a.arch) == target_arch) {
         return a;
       }
     }
     for (const auto& a : assets) {
+      const std::string ap = detail::normalize_platform(a.platform);
       if (a.kind == "full" && a.component == component &&
-          (a.platform == platform || a.platform == "any") && a.arch == "universal") {
+          (ap == target_platform || ap == "any") &&
+          detail::normalize_arch(a.arch) == "universal") {
         return a;
       }
     }
@@ -366,90 +983,312 @@ inline std::optional<Asset> select_asset(const std::vector<Asset>& assets,
 class Client {
  public:
   Client(ClientOptions options, HttpTransport transport)
-      : opts_(std::move(options)), transport_(std::move(transport)) {
+      : opts_(std::move(options)),
+        transport_(std::move(transport)),
+        state_(std::make_shared<State>()) {
+    opts_.org = detail::trim(opts_.org);
+    opts_.project = detail::trim(opts_.project);
+    opts_.current_version = detail::trim(opts_.current_version);
     if (opts_.org.empty() || opts_.project.empty()) {
       throw std::invalid_argument("thoon: org and project are required");
     }
+    if (opts_.current_version.empty()) {
+      throw std::invalid_argument("thoon: current_version is required");
+    }
+    opts_.channel = detail::trim(opts_.channel);
+    if (opts_.channel.empty()) opts_.channel = "stable";
+
+    opts_.base_url = detail::strip_trailing_slash(detail::trim(opts_.base_url));
     if (opts_.base_url.empty()) opts_.base_url = std::string(kDefaultBaseUrl);
-    opts_.base_url = detail::strip_trailing_slash(opts_.base_url);
-    opts_.feed_base_url = detail::strip_trailing_slash(opts_.feed_base_url);
-    if (opts_.platform.empty()) opts_.platform = default_platform();
-    if (opts_.arch.empty()) opts_.arch = default_arch();
+    if (!detail::is_trusted_url(opts_.base_url)) {
+      throw std::invalid_argument("thoon: untrusted base_url: " + opts_.base_url);
+    }
+
+    opts_.feed_base_url = detail::strip_trailing_slash(detail::trim(opts_.feed_base_url));
+    if (!opts_.feed_base_url.empty() && !detail::is_trusted_url(opts_.feed_base_url)) {
+      throw std::invalid_argument("thoon: untrusted feed_base_url: " + opts_.feed_base_url);
+    }
+
+    opts_.platform = opts_.platform.empty() ? default_platform()
+                                            : detail::normalize_platform(opts_.platform);
+    opts_.arch = opts_.arch.empty() ? default_arch() : detail::normalize_arch(opts_.arch);
+    if (opts_.timeout_seconds <= 0) opts_.timeout_seconds = kDefaultMetadataTimeoutSec;
   }
 
-  UpdateCheck check_update() const {
+  const ClientOptions& options() const { return opts_; }
+
+  FeedUrls urls(std::string_view channel = "") const {
+    const std::string base = feed_base(channel);
+    return FeedUrls{
+        base,
+        base + "/generic.json",
+        base + "/latest.json",
+        base + "/electron",
+        base + "/appcast.xml",
+        base + "/appcast-windows.xml",
+        base + "/changelog.json",
+        base + "/github-releases.json",
+    };
+  }
+
+  UpdateCheck check_update(const CheckUpdateOptions& opts = {}) const {
+    std::string url = feed_base("") + "/generic.json?platform=" +
+                      detail::url_encode(opts_.platform) +
+                      "&arch=" + detail::url_encode(opts_.arch) +
+                      "&currentVersion=" + detail::url_encode(opts_.current_version);
+    if (auto v = detail::trim(opts.variant); !v.empty()) url += "&variant=" + detail::url_encode(v);
+    if (auto c = detail::trim(opts.component); !c.empty()) url += "&component=" + detail::url_encode(c);
+    if (auto os = detail::trim(opts.os_version); !os.empty()) url += "&osVersion=" + detail::url_encode(os);
+
     HttpRequest req;
     req.method = "GET";
-    req.url = feed_base() + "/generic.json?platform=" + detail::url_encode(opts_.platform) +
-              "&arch=" + detail::url_encode(opts_.arch) +
-              "&currentVersion=" + detail::url_encode(opts_.current_version);
+    req.url = std::move(url);
+    req.timeout_seconds = opts_.timeout_seconds;
     add_headers(req, true);
-    HttpResponse res = transport_(req);
+    req.headers.emplace_back("X-Thoon-Client-Version", opts_.current_version);
+
+    std::string etag = detail::trim(opts.if_none_match);
+    if (etag.empty()) {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      etag = state_->feed_etag;
+    }
+    if (!etag.empty()) req.headers.emplace_back("If-None-Match", etag);
+
+    HttpResponse res = execute_with_redirects(std::move(req));
 
     UpdateCheck result;
-    if (auto min_ver = res.header("X-Thoon-Min-Version")) {
-      result.skew = Skew{*min_ver, res.header("X-Thoon-Skew-Status").value_or("")};
-    }
+    result.skew = read_skew(res);
+    const auto resp_etag = res.header("ETag");
+
     if (res.status == 204) {
       result.status = UpdateStatus::UpToDate;
       return result;
     }
+    if (res.status == 304) {
+      result.status = UpdateStatus::NotModified;
+      result.etag = resp_etag.has_value() ? resp_etag
+                                          : (etag.empty() ? std::nullopt : std::optional<std::string>(etag));
+      return result;
+    }
     if (res.status == 426) {
       result.status = UpdateStatus::ManualUpdateRequired;
+      if (res.body.size() <= kMaxJsonBytes) {
+        result.manual_update = detail::parse_manual_update(res.body);
+      }
       return result;
     }
     if (res.status < 200 || res.status >= 300) {
       throw std::runtime_error("thoon: update check failed with HTTP " + std::to_string(res.status));
     }
+    if (res.body.size() > kMaxJsonBytes) {
+      throw std::runtime_error("thoon: feed response exceeds 1 MiB limit");
+    }
     Release rel = detail::parse_release(res.body);
+    if (resp_etag && !resp_etag->empty()) {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      state_->feed_etag = *resp_etag;
+    }
     result.status = UpdateStatus::Available;
+    result.etag = resp_etag;
     result.asset = select_asset(rel.assets, opts_.platform, opts_.arch);
     result.release = std::move(rel);
     return result;
   }
 
-  std::string download_verified(const Asset& asset) const {
-    if (asset.sha256.empty()) {
-      throw std::runtime_error("thoon: the release has no sha256 for this file");
+  ChangelogPage changelog(const ChangelogOptions& opts = {}) const {
+    std::string query;
+    auto add_param = [&](std::string_view k, std::string_view v) {
+      query += query.empty() ? "?" : "&";
+      query += k;
+      query += "=";
+      query += detail::url_encode(v);
+    };
+    if (auto s = detail::trim(opts.since); !s.empty()) add_param("since", s);
+    if (opts.limit > 0) {
+      const int clamped = std::min(opts.limit, 100);
+      add_param("limit", std::to_string(clamped));
+    }
+    if (auto c = detail::trim(opts.cursor); !c.empty()) add_param("cursor", c);
+
+    HttpRequest req;
+    req.method = "GET";
+    req.url = feed_base("") + "/changelog.json" + query;
+    req.timeout_seconds = opts_.timeout_seconds;
+    add_headers(req, true);
+
+    std::string etag = detail::trim(opts.if_none_match);
+    if (etag.empty()) {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      etag = state_->changelog_etag;
+    }
+    if (!etag.empty()) req.headers.emplace_back("If-None-Match", etag);
+
+    HttpResponse res = execute_with_redirects(std::move(req));
+    const auto resp_etag = res.header("ETag");
+
+    if (res.status == 304) {
+      ChangelogPage page;
+      page.project = opts_.project;
+      page.channel = opts_.channel;
+      page.not_modified = true;
+      page.etag = resp_etag.has_value() ? resp_etag
+                                        : (etag.empty() ? std::nullopt : std::optional<std::string>(etag));
+      return page;
+    }
+    if (res.status != 200) {
+      throw std::runtime_error("thoon: changelog failed with HTTP " + std::to_string(res.status));
+    }
+    if (res.body.size() > kMaxJsonBytes) {
+      throw std::runtime_error("thoon: changelog response exceeds 1 MiB limit");
+    }
+    ChangelogPage page = detail::parse_changelog(res.body);
+    if (resp_etag && !resp_etag->empty()) {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      state_->changelog_etag = *resp_etag;
+    }
+    page.etag = resp_etag;
+    return page;
+  }
+
+  std::vector<uint8_t> download_verified(const Asset& asset) const {
+    const std::string expected = detail::normalize_sha256(asset.sha256);
+    if (!detail::is_trusted_url(asset.url)) {
+      throw std::runtime_error("thoon: untrusted asset URL: " + asset.url);
     }
     HttpRequest req;
     req.method = "GET";
-    // Without the device ID and license key, as the file can be on another server
+    // Without auth/device/cookie headers, as the file can be on another server.
     req.url = asset.url;
-    HttpResponse res = transport_(req);
+    req.timeout_seconds = 0;
+    HttpResponse res = execute_with_redirects(std::move(req));
     if (res.status < 200 || res.status >= 300) {
       throw std::runtime_error("thoon: download failed with HTTP " + std::to_string(res.status));
     }
-    if (detail::lower(detail::sha256_hex(res.body)) != detail::lower(asset.sha256)) {
-      throw std::runtime_error("thoon: sha256 mismatch");
+    const std::string actual = detail::sha256_hex(res.body);
+    if (!detail::eq_ci(actual, expected)) {
+      throw std::runtime_error("thoon: sha256 mismatch: expected " + expected + ", got " + actual);
     }
-    return res.body;
+    return std::vector<uint8_t>(res.body.begin(), res.body.end());
   }
 
-  void report_start() const {
+  // Downloads asset to a temp file in target_path's directory, verifies SHA-256,
+  // and atomically renames into target_path. Removes temp file on any error.
+  void download_verified_to_file(const Asset& asset,
+                                 const std::filesystem::path& target_path) const {
+    const auto bytes = download_verified(asset);
+    const auto parent = target_path.has_parent_path() ? target_path.parent_path()
+                                                      : std::filesystem::path(".");
+    const auto nonce = detail::temp_counter().fetch_add(1, std::memory_order_relaxed);
+    const auto tmp_path = parent / (".thoon-tmp-" + std::to_string(nonce));
+    try {
+      {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("thoon: failed to open temp file for download");
+        if (!bytes.empty()) {
+          out.write(reinterpret_cast<const char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+        }
+        out.flush();
+        if (!out) throw std::runtime_error("thoon: failed to write temp file");
+      }
+      std::filesystem::rename(tmp_path, target_path);
+    } catch (...) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_path, ec);
+      throw;
+    }
+  }
+
+  void report_start(const ReportStartOptions& opts = {}) const {
+    {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      if (state_->telemetry_disabled) return;
+    }
     std::string body = "{\"version\":\"" + detail::json_escape(opts_.current_version) +
                        "\",\"channel\":\"" + detail::json_escape(opts_.channel) +
                        "\",\"platform\":\"" + detail::json_escape(opts_.platform) +
-                       "\",\"arch\":\"" + detail::json_escape(opts_.arch) + "\"}";
-    post_report("boot-ok", body);
+                       "\",\"arch\":\"" + detail::json_escape(opts_.arch) + "\"";
+    if (auto c = detail::trim(opts.campaign); !c.empty()) {
+      body += ",\"campaign\":\"" + detail::json_escape(c) + "\"";
+    }
+    if (auto r = detail::trim(opts.rollback_from_version); !r.empty()) {
+      body += ",\"rollbackFromVersion\":\"" + detail::json_escape(r) + "\"";
+    }
+    if (auto reason = detail::trim(opts.reboot_reason); !reason.empty()) {
+      body += ",\"rebootReason\":\"" + detail::json_escape(reason) + "\"";
+    }
+    body += "}";
+    const HttpResponse res = post_report("boot-ok", std::move(body));
+    if (res.status == 202 && !res.body.empty()) {
+      try {
+        const auto v = detail::json::parse(res.body);
+        if (v.get_bool("accepted") == false && v.get_string("reason") == "zero_telemetry") {
+          std::lock_guard<std::mutex> lock(state_->mu);
+          state_->telemetry_disabled = true;
+        }
+      } catch (const std::exception&) {
+      }
+    }
   }
 
   void report_crash(const CrashReport& report) const {
+    {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      if (state_->telemetry_disabled) return;
+    }
     std::string body = "{\"version\":\"" + detail::json_escape(opts_.current_version) +
                        "\",\"channel\":\"" + detail::json_escape(opts_.channel) +
                        "\",\"platform\":\"" + detail::json_escape(opts_.platform) +
                        "\",\"arch\":\"" + detail::json_escape(opts_.arch) +
                        "\",\"errorType\":\"" + detail::json_escape(report.error_type) +
-                       "\",\"message\":\"" + detail::json_escape(report.message) +
-                       "\",\"signature\":\"" + detail::json_escape(report.signature) + "\"}";
-    post_report("", body);
+                       "\",\"message\":\"" + detail::json_escape(report.message) + "\"";
+    if (!report.signature.empty()) {
+      body += ",\"signature\":\"" + detail::json_escape(report.signature) + "\"";
+    }
+    if (!report.stack.empty()) {
+      body += ",\"stack\":\"" + detail::json_escape(report.stack) + "\"";
+    }
+    if (!report.format.empty()) {
+      body += ",\"format\":\"" + detail::json_escape(report.format) + "\"";
+    }
+    body += "}";
+    const HttpResponse res = post_report("", std::move(body));
+    if (res.status == 204) {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      state_->telemetry_disabled = true;
+    }
   }
 
  private:
-  std::string feed_base() const {
-    if (!opts_.feed_base_url.empty()) return opts_.feed_base_url + "/ch/" + detail::url_encode(opts_.channel);
+  struct State {
+    std::mutex mu;
+    std::string feed_etag;
+    std::string changelog_etag;
+    bool telemetry_disabled = false;
+  };
+
+  std::string feed_base(std::string_view channel) const {
+    const std::string ch_trimmed = detail::trim(channel);
+    const std::string_view ch = ch_trimmed.empty() ? std::string_view(opts_.channel) : ch_trimmed;
+    if (!opts_.feed_base_url.empty()) {
+      return opts_.feed_base_url + "/ch/" + detail::url_encode(ch);
+    }
     return opts_.base_url + "/u/" + detail::url_encode(opts_.org) + "/" +
-           detail::url_encode(opts_.project) + "/ch/" + detail::url_encode(opts_.channel);
+           detail::url_encode(opts_.project) + "/ch/" + detail::url_encode(ch);
+  }
+
+  static std::optional<Skew> read_skew(const HttpResponse& res) {
+    auto min_ver = res.header("X-Thoon-Min-Version");
+    auto status = res.header("X-Thoon-Skew-Status");
+    auto offered_raw = res.header("X-Thoon-Offered");
+    std::optional<bool> offered;
+    if (offered_raw) {
+      const std::string t = detail::trim(*offered_raw);
+      if (t == "1") offered = true;
+      else if (t == "0") offered = false;
+    }
+    if (!min_ver && !status && !offered) return std::nullopt;
+    return Skew{min_ver.value_or(""), status.value_or(""), offered};
   }
 
   void add_headers(HttpRequest& req, bool include_license) const {
@@ -459,7 +1298,45 @@ class Client {
     }
   }
 
-  void post_report(std::string_view suffix, std::string body) const {
+  HttpResponse execute_with_redirects(HttpRequest req) const {
+    for (size_t hop = 0; hop <= kMaxRedirects; ++hop) {
+      HttpResponse res = transport_(req);
+      if (res.status != 301 && res.status != 302 && res.status != 303 &&
+          res.status != 307 && res.status != 308) {
+        return res;
+      }
+      const auto location = res.header("Location");
+      if (!location) return res;
+
+      const std::string next_url = detail::resolve_redirect_url(req.url, *location);
+      const auto cur_origin = detail::parse_origin(req.url);
+      const auto next_origin = detail::parse_origin(next_url);
+      if (!cur_origin || !next_origin) {
+        throw std::runtime_error("thoon: redirect blocked (invalid origin)");
+      }
+      if (cur_origin->scheme == "https" && next_origin->scheme == "http") {
+        throw std::runtime_error("thoon: redirect blocked (HTTPS to HTTP downgrade)");
+      }
+      if (*cur_origin != *next_origin) {
+        detail::strip_sensitive_headers(req.headers);
+      }
+      if ((res.status == 301 || res.status == 302 || res.status == 303) &&
+          detail::eq_ci(req.method, "POST")) {
+        req.method = "GET";
+        req.body.clear();
+        req.headers.erase(
+            std::remove_if(req.headers.begin(), req.headers.end(), [](const auto& kv) {
+              return detail::eq_ci(kv.first, "Content-Type") ||
+                     detail::eq_ci(kv.first, "Content-Length");
+            }),
+            req.headers.end());
+      }
+      req.url = next_url;
+    }
+    throw std::runtime_error("thoon: exceeded maximum redirect limit");
+  }
+
+  HttpResponse post_report(std::string_view suffix, std::string body) const {
     HttpRequest req;
     req.method = "POST";
     req.url = opts_.base_url + "/c/" + detail::url_encode(opts_.project);
@@ -468,17 +1345,20 @@ class Client {
       req.url += suffix;
     }
     req.url += "?org=" + detail::url_encode(opts_.org);
+    req.timeout_seconds = std::min(opts_.timeout_seconds, kDefaultTelemetryTimeoutSec);
     add_headers(req, false);
     req.headers.emplace_back("Content-Type", "application/json");
     req.body = std::move(body);
-    HttpResponse res = transport_(req);
+    HttpResponse res = execute_with_redirects(std::move(req));
     if (res.status < 200 || res.status >= 300) {
       throw std::runtime_error("thoon: report failed with HTTP " + std::to_string(res.status));
     }
+    return res;
   }
 
   ClientOptions opts_;
   HttpTransport transport_;
+  std::shared_ptr<State> state_;
 };
 
 }  // namespace thoon

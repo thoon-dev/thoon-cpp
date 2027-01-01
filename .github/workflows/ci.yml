@@ -8,8 +8,37 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        build_type: [Debug, Release]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure
+      - name: Configure and test (${{ matrix.build_type }})
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - name: ASan + UBSan check
+        if: matrix.build_type == 'Debug'
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined \
+            -Iinclude tests/thoon_test.cpp -o /tmp/thoon_cpp_asan
+          /tmp/thoon_cpp_asan
+      - name: libcurl header syntax check
+        if: matrix.os == 'ubuntu-latest' && matrix.build_type == 'Debug'
+        run: |
+          printf '#include "thoon/curl.hpp"\n' | c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
+            -DTHOON_WITH_CURL -Iinclude -x c++ -
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
