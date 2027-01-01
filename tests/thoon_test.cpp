@@ -528,8 +528,8 @@ int main() {
   // Checksum mismatch + temp-file cleanup + parent directory creation
   {
     const auto base_dir = std::filesystem::temp_directory_path() / "thoon_cpp_cleanup_test";
-    std::error_code ec;
-    std::filesystem::remove_all(base_dir, ec);
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(base_dir, cleanup_ec);
 
     thoon::ClientOptions o;
     o.org = "acme";
@@ -569,7 +569,7 @@ int main() {
       REQUIRE(entry.path().filename().string().rfind(".thoon-tmp-", 0) != 0);
     }
 
-    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::remove_all(base_dir, cleanup_ec);
   }
 
   // >1 MiB JSON rejection

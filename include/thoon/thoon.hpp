@@ -35,6 +35,7 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <share.h>
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
@@ -1245,11 +1246,13 @@ inline void write_exclusive_temp_file(const std::filesystem::path& parent,
   for (int attempt = 0; attempt < 8; ++attempt) {
     const auto candidate = parent / (".thoon-tmp-" + random_hex_suffix());
 #if defined(_WIN32)
-    const int fd = ::_wopen(candidate.c_str(),
-                            _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
-                            _S_IREAD | _S_IWRITE);
-    if (fd < 0) {
-      if (errno == EEXIST) continue;
+    int fd = -1;
+    const errno_t open_err = ::_wsopen_s(&fd, candidate.c_str(),
+                                         _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
+                                         _SH_DENYRW,
+                                         _S_IREAD | _S_IWRITE);
+    if (open_err != 0 || fd < 0) {
+      if (open_err == EEXIST) continue;
       throw std::runtime_error("thoon: failed to create exclusive temp file");
     }
     created_path = candidate;
