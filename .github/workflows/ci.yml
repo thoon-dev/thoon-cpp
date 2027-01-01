@@ -31,6 +31,7 @@ jobs:
       - name: libcurl header syntax check
         if: matrix.os == 'ubuntu-latest' && matrix.build_type == 'Debug'
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
           printf '#include "thoon/curl.hpp"\n' | c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
             -DTHOON_WITH_CURL -Iinclude -x c++ -
 
