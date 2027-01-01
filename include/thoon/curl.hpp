@@ -31,29 +31,38 @@ struct SlistDeleter {
 };
 
 inline size_t write_body_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-  auto* body = static_cast<std::string*>(userdata);
-  body->append(ptr, size * nmemb);
-  return size * nmemb;
+  try {
+    const size_t total = size * nmemb;
+    auto* body = static_cast<std::string*>(userdata);
+    body->append(ptr, total);
+    return total;
+  } catch (...) {
+    return 0;
+  }
 }
 
 inline size_t write_header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
-  const size_t total = size * nitems;
-  auto* headers = static_cast<std::vector<std::pair<std::string, std::string>>*>(userdata);
-  std::string line(buffer, total);
-  const auto colon = line.find(':');
-  if (colon != std::string::npos) {
-    std::string key = line.substr(0, colon);
-    std::string val = line.substr(colon + 1);
-    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
-      val.erase(val.begin());
+  try {
+    const size_t total = size * nitems;
+    auto* headers = static_cast<std::vector<std::pair<std::string, std::string>>*>(userdata);
+    std::string line(buffer, total);
+    const auto colon = line.find(':');
+    if (colon != std::string::npos) {
+      std::string key = line.substr(0, colon);
+      std::string val = line.substr(colon + 1);
+      while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+        val.erase(val.begin());
+      }
+      while (!val.empty() && (val.back() == '\r' || val.back() == '\n' ||
+                              std::isspace(static_cast<unsigned char>(val.back())))) {
+        val.pop_back();
+      }
+      headers->emplace_back(std::move(key), std::move(val));
     }
-    while (!val.empty() && (val.back() == '\r' || val.back() == '\n' ||
-                            std::isspace(static_cast<unsigned char>(val.back())))) {
-      val.pop_back();
-    }
-    headers->emplace_back(std::move(key), std::move(val));
+    return total;
+  } catch (...) {
+    return 0;
   }
-  return total;
 }
 
 inline HttpResponse execute_once(const HttpRequest& req, long timeout_seconds) {
@@ -77,6 +86,7 @@ inline HttpResponse execute_once(const HttpRequest& req, long timeout_seconds) {
   curl_easy_setopt(handle.get(), CURLOPT_URL, req.url.c_str());
   // Redirects are handled manually below so we enforce scheme, downgrade, and header stripping.
   curl_easy_setopt(handle.get(), CURLOPT_FOLLOWLOCATION, 0L);
+  curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(handle.get(), CURLOPT_CONNECTTIMEOUT, 10L);
   if (timeout_seconds > 0) {
     curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT, timeout_seconds);
@@ -92,12 +102,14 @@ inline HttpResponse execute_once(const HttpRequest& req, long timeout_seconds) {
   if (req.method == "POST") {
     curl_easy_setopt(handle.get(), CURLOPT_POST, 1L);
     curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDS, req.body.data());
-    curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(req.body.size()));
+    curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDSIZE_LARGE,
+                     static_cast<curl_off_t>(req.body.size()));
   } else if (req.method != "GET") {
     curl_easy_setopt(handle.get(), CURLOPT_CUSTOMREQUEST, req.method.c_str());
     if (!req.body.empty()) {
       curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDS, req.body.data());
-      curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(req.body.size()));
+      curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDSIZE_LARGE,
+                       static_cast<curl_off_t>(req.body.size()));
     }
   }
 
@@ -116,8 +128,8 @@ inline HttpResponse execute_once(const HttpRequest& req, long timeout_seconds) {
 
 inline HttpTransport make_transport(long default_timeout_seconds = 10) {
   return [default_timeout_seconds](HttpRequest req) -> HttpResponse {
-    const long timeout = req.timeout_seconds > 0 ? static_cast<long>(req.timeout_seconds)
-                                                 : default_timeout_seconds;
+    const long timeout = req.timeout_seconds < 0 ? default_timeout_seconds
+                                                 : static_cast<long>(req.timeout_seconds);
     for (size_t hop = 0; hop <= kMaxRedirects; ++hop) {
       HttpResponse res = detail::execute_once(req, timeout);
       if (res.status != 301 && res.status != 302 && res.status != 303 &&
@@ -128,6 +140,9 @@ inline HttpTransport make_transport(long default_timeout_seconds = 10) {
       if (!location) return res;
 
       const std::string next_url = thoon::detail::resolve_redirect_url(req.url, *location);
+      if (!thoon::detail::is_trusted_url(next_url)) {
+        throw std::runtime_error("thoon/curl: redirect blocked (untrusted URL)");
+      }
       const auto cur_origin = thoon::detail::parse_origin(req.url);
       const auto next_origin = thoon::detail::parse_origin(next_url);
       if (!cur_origin || !next_origin) {

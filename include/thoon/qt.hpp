@@ -42,8 +42,9 @@ inline HttpTransport make_transport(QNetworkAccessManager& manager,
     qreq.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                       QNetworkRequest::ManualRedirectPolicy);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    const int timeout_ms =
-        req.timeout_seconds > 0 ? req.timeout_seconds * 1000 : default_transfer_timeout_ms;
+    const int timeout_ms = req.timeout_seconds < 0
+                               ? default_transfer_timeout_ms
+                               : (req.timeout_seconds == 0 ? 0 : req.timeout_seconds * 1000);
     if (timeout_ms > 0) qreq.setTransferTimeout(timeout_ms);
 #endif
     for (const auto& [k, v] : req.headers) {
@@ -64,7 +65,9 @@ inline HttpTransport make_transport(QNetworkAccessManager& manager,
 
     QEventLoop loop;
     QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    loop.exec();
+    if (!reply->isFinished()) {
+      loop.exec();
+    }
 
     HttpResponse out;
     out.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();

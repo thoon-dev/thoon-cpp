@@ -295,6 +295,414 @@ int main() {
     REQUIRE(bridge.started() && bridge.stopped());
   }
 
+  // Timeout semantics: default -1 on HttpRequest, 0 for downloads, positive for metadata
+  {
+    thoon::HttpRequest def_req;
+    REQUIRE(def_req.timeout_seconds == -1);
+    int check_timeout = -1;
+    int dl_timeout = -1;
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+    thoon::Client c(o, [&](const thoon::HttpRequest& req) -> thoon::HttpResponse {
+      if (req.url.find("/generic.json") != std::string::npos) {
+        check_timeout = req.timeout_seconds;
+        return {204, {}, ""};
+      }
+      dl_timeout = req.timeout_seconds;
+      return {200, {}, payload};
+    });
+    (void)c.check_update();
+    REQUIRE(check_timeout == thoon::kDefaultMetadataTimeoutSec);
+    thoon::Asset a;
+    a.sha256 = digest;
+    a.url = "https://cdn.example.com/app.bin";
+    (void)c.download_verified(a);
+    REQUIRE(dl_timeout == 0);
+  }
+
+  // Redirect hop limit: 5 hops succeed, 6 hops throw
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+
+    size_t hops5 = 0;
+    thoon::Client c5(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      if (hops5 < 5) {
+        ++hops5;
+        return {302, {{"Location", "https://api.thoon.dev/hop/" + std::to_string(hops5)}}, ""};
+      }
+      return {204, {}, ""};
+    });
+    REQUIRE(c5.check_update().status == thoon::UpdateStatus::UpToDate);
+    REQUIRE(hops5 == 5);
+
+    size_t hops6 = 0;
+    thoon::Client c6(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      ++hops6;
+      return {302, {{"Location", "https://api.thoon.dev/hop/" + std::to_string(hops6)}}, ""};
+    });
+    REQUIRE_THROWS(c6.check_update());
+  }
+
+  // Relative redirect resolution: ?q=1, /a, a, //h
+  {
+    REQUIRE(thoon::detail::resolve_redirect_url("https://api.thoon.dev/u/acme/app/generic.json?old=1",
+                                                "?q=1") ==
+            "https://api.thoon.dev/u/acme/app/generic.json?q=1");
+    REQUIRE(thoon::detail::resolve_redirect_url("https://api.thoon.dev/u/acme/app/generic.json?old=1",
+                                                "/a") == "https://api.thoon.dev/a");
+    REQUIRE(thoon::detail::resolve_redirect_url("https://api.thoon.dev/u/acme/app/generic.json?old=1",
+                                                "a") == "https://api.thoon.dev/u/acme/app/a");
+    REQUIRE(thoon::detail::resolve_redirect_url("https://api.thoon.dev/u/acme/app/generic.json",
+                                                "//cdn.example.com/feed.json") ==
+            "https://cdn.example.com/feed.json");
+  }
+
+  // Untrusted redirect targets: http://evil (even from http://localhost) and user:pass@
+  {
+    REQUIRE(!thoon::detail::parse_origin("https://user:pass@api.thoon.dev/x").has_value());
+
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+    o.base_url = "http://localhost:8787";
+
+    thoon::Client cevil(o, [](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {302, {{"Location", "http://evil.example.com/feed.json"}}, ""};
+    });
+    REQUIRE_THROWS(cevil.check_update());
+
+    thoon::Client cuserinfo(o, [](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {302, {{"Location", "https://user:pass@api.thoon.dev/feed.json"}}, ""};
+    });
+    REQUIRE_THROWS(cuserinfo.check_update());
+  }
+
+  // 301/302/303 vs 307/308 POST redirect method & body handling
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+
+    for (int code : {301, 302, 303}) {
+      std::vector<thoon::HttpRequest> reqs;
+      thoon::Client c(o, [&](const thoon::HttpRequest& req) -> thoon::HttpResponse {
+        reqs.push_back(req);
+        if (reqs.size() == 1) {
+          return {code, {{"Location", "https://api.thoon.dev/redirected"}}, ""};
+        }
+        return {202, {}, R"({"accepted":true})"};
+      });
+      c.report_start();
+      REQUIRE(reqs.size() == 2);
+      REQUIRE(reqs[0].method == "POST");
+      REQUIRE(reqs[1].method == "GET");
+      REQUIRE(reqs[1].body.empty());
+      for (const auto& [k, v] : reqs[1].headers) {
+        (void)v;
+        REQUIRE(!thoon::detail::eq_ci(k, "Content-Type"));
+        REQUIRE(!thoon::detail::eq_ci(k, "Content-Length"));
+      }
+    }
+
+    for (int code : {307, 308}) {
+      std::vector<thoon::HttpRequest> reqs;
+      thoon::Client c(o, [&](const thoon::HttpRequest& req) -> thoon::HttpResponse {
+        reqs.push_back(req);
+        if (reqs.size() == 1) {
+          return {code, {{"Location", "https://api.thoon.dev/redirected"}}, ""};
+        }
+        return {202, {}, R"({"accepted":true})"};
+      });
+      c.report_start();
+      REQUIRE(reqs.size() == 2);
+      REQUIRE(reqs[0].method == "POST");
+      REQUIRE(reqs[1].method == "POST");
+      REQUIRE(reqs[1].body == reqs[0].body);
+    }
+  }
+
+  // Symmetric zero-telemetry auto-disable on 202 and 204 for both report_start and report_crash
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+
+    // 202 zero_telemetry on report_start disables subsequent report_start & report_crash
+    {
+      int calls = 0;
+      thoon::Client c(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+        ++calls;
+        return {202, {}, R"({"accepted":false,"reason":"zero_telemetry"})"};
+      });
+      c.report_start();
+      c.report_start();
+      c.report_crash({"err", "msg", "", "", ""});
+      REQUIRE(calls == 1);
+    }
+    // 204 on report_start disables subsequent calls
+    {
+      int calls = 0;
+      thoon::Client c(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+        ++calls;
+        return {204, {}, ""};
+      });
+      c.report_start();
+      c.report_crash({"err", "msg", "", "", ""});
+      REQUIRE(calls == 1);
+    }
+    // 202 zero_telemetry on report_crash disables subsequent calls
+    {
+      int calls = 0;
+      thoon::Client c(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+        ++calls;
+        return {202, {}, R"({"accepted":false,"reason":"zero_telemetry"})"};
+      });
+      c.report_crash({"err", "msg", "", "", ""});
+      c.report_start();
+      REQUIRE(calls == 1);
+    }
+    // 204 on report_crash disables subsequent calls
+    {
+      int calls = 0;
+      thoon::Client c(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+        ++calls;
+        return {204, {}, ""};
+      });
+      c.report_crash({"err", "msg", "", "", ""});
+      c.report_start();
+      REQUIRE(calls == 1);
+    }
+  }
+
+  // Changelog 304 & multi-page ETag isolation
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+    std::vector<thoon::HttpRequest> cl_reqs;
+    thoon::Client c(o, [&](const thoon::HttpRequest& req) -> thoon::HttpResponse {
+      cl_reqs.push_back(req);
+      std::string inm;
+      for (const auto& [k, v] : req.headers) {
+        if (thoon::detail::eq_ci(k, "If-None-Match")) inm = v;
+      }
+      if (req.url.find("cursor=p2") != std::string::npos) {
+        if (inm == "\"cl-p2\"") return {304, {{"ETag", " \"cl-p2\" "}}, ""};
+        return {200,
+                {{"ETag", " \"cl-p2\" "}},
+                R"({"project":"app","channel":"stable","releases":[{"id":"r2","version":"1.1.0","channel":"stable"}]})"};
+      }
+      if (inm == "\"cl-p1\"") return {304, {}, ""};
+      return {200,
+              {{"ETag", " \"cl-p1\" "}},
+              R"({"project":"app","channel":"stable","releases":[{"id":"r1","version":"1.2.0","channel":"stable"}],"nextCursor":"p2"})"};
+    });
+
+    auto p1 = c.changelog();
+    REQUIRE(!p1.not_modified && p1.etag == "\"cl-p1\"" && p1.next_cursor == "p2");
+
+    // Page 2 must NOT send page 1's ETag
+    auto p2 = c.changelog({"", 0, "p2", ""});
+    REQUIRE(!p2.not_modified && p2.etag == "\"cl-p2\"");
+    for (const auto& [k, v] : cl_reqs.back().headers) {
+      (void)v;
+      REQUIRE(!thoon::detail::eq_ci(k, "If-None-Match"));
+    }
+
+    // Re-fetching page 1 and page 2 hits 304 with their respective ETags
+    auto p1_304 = c.changelog();
+    REQUIRE(p1_304.not_modified && p1_304.etag == "\"cl-p1\"");
+    auto p2_304 = c.changelog({"", 0, "p2", ""});
+    REQUIRE(p2_304.not_modified && p2_304.etag == "\"cl-p2\"");
+  }
+
+  // Checksum mismatch + temp-file cleanup + parent directory creation
+  {
+    const auto base_dir = std::filesystem::temp_directory_path() / "thoon_cpp_cleanup_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+
+    // Mismatch leaves no temp files
+    thoon::Client cbad(o, [](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {200, {}, "corrupted-bytes"};
+    });
+    thoon::Asset a;
+    a.sha256 = digest;
+    a.url = "https://cdn.example.com/app.bin";
+    REQUIRE_THROWS(cbad.download_verified_to_file(a, base_dir / "nested" / "app.bin"));
+    REQUIRE(!std::filesystem::exists(base_dir / "nested" / "app.bin"));
+
+    // Valid download creates missing parent dirs and cleans up temp file
+    thoon::Client cgood(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {200, {}, payload};
+    });
+    const auto nested_dest = base_dir / "nested" / "dir" / "app.bin";
+    cgood.download_verified_to_file(a, nested_dest);
+    REQUIRE(std::filesystem::exists(nested_dest));
+    for (const auto& entry : std::filesystem::directory_iterator(nested_dest.parent_path())) {
+      REQUIRE(entry.path().filename().string().rfind(".thoon-tmp-", 0) != 0);
+    }
+
+    // Rename failure (target is a non-empty directory) cleans up temp file
+    const auto non_empty_dir = base_dir / "non_empty_target";
+    std::filesystem::create_directories(non_empty_dir);
+    {
+      std::ofstream f(non_empty_dir / "keep.txt");
+      f << "x";
+    }
+    REQUIRE_THROWS(cgood.download_verified_to_file(a, non_empty_dir));
+    for (const auto& entry : std::filesystem::directory_iterator(base_dir)) {
+      REQUIRE(entry.path().filename().string().rfind(".thoon-tmp-", 0) != 0);
+    }
+
+    std::filesystem::remove_all(base_dir, ec);
+  }
+
+  // >1 MiB JSON rejection
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+    const std::string huge(thoon::kMaxJsonBytes + 1, ' ');
+    thoon::Client chuge(o, [&](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {200, {}, huge};
+    });
+    REQUIRE_THROWS(chuge.check_update());
+    REQUIRE_THROWS(chuge.changelog());
+  }
+
+  // 429 Retry-After (delta-seconds & HTTP-date)
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+
+    // Delta-seconds
+    thoon::Client c429_delta(o, [](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {429, {{"Retry-After", " 120 "}}, ""};
+    });
+    bool caught_delta = false;
+    try {
+      (void)c429_delta.check_update();
+    } catch (const thoon::Error& e) {
+      caught_delta = true;
+      REQUIRE(e.status_code == 429);
+      REQUIRE(e.retry_after_seconds.has_value() && *e.retry_after_seconds == 120);
+    }
+    REQUIRE(caught_delta);
+
+    // RFC 9110 HTTP-date (deterministic unit check + live client check)
+    const auto fixed_delta =
+        thoon::detail::parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 784111700LL);
+    REQUIRE(fixed_delta.has_value() && *fixed_delta == 77);
+    const auto past_delta =
+        thoon::detail::parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 784112000LL);
+    REQUIRE(past_delta.has_value() && *past_delta == 0);
+
+    thoon::Client c429_date(o, [](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {429, {{"Retry-After", "Wed, 21 Oct 2099 07:28:00 GMT"}}, ""};
+    });
+    bool caught_date = false;
+    try {
+      (void)c429_date.changelog();
+    } catch (const thoon::Error& e) {
+      caught_date = true;
+      REQUIRE(e.status_code == 429);
+      REQUIRE(e.retry_after_seconds.has_value() && *e.retry_after_seconds > 0);
+    }
+    REQUIRE(caught_date);
+  }
+
+  // Comma-folded skew headers (RFC 9110)
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+    thoon::Client cskew(o, [](const thoon::HttpRequest&) -> thoon::HttpResponse {
+      return {204,
+              {{"X-Thoon-Min-Version", " 1.2.0 , 1.2.0 "},
+               {"X-Thoon-Skew-Status", " behind , behind "},
+               {"X-Thoon-Offered", " 1 , 0 "}},
+              ""};
+    });
+    auto r = cskew.check_update();
+    REQUIRE(r.skew.has_value());
+    REQUIRE(r.skew->min_version == "1.2.0");
+    REQUIRE(r.skew->status == "behind");
+    REQUIRE(r.skew->offered == true);
+  }
+
+  // PII scrubbing & size caps in report_crash
+  {
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "1.0.0";
+    std::string sent_body;
+    thoon::Client ccrash(o, [&](const thoon::HttpRequest& req) -> thoon::HttpResponse {
+      sent_body = req.body;
+      return {202, {}, R"({"accepted":true})"};
+    });
+
+    thoon::CrashReport r;
+    r.error_type = "RuntimeError";
+    r.message = "Failed at /Users/alice/app.cpp and /home/bob/run.sh and C:\\Users\\carol\\app.exe "
+                "auth Bearer eyJhbGciOiJIUzI1NiJ9.abc.def contact alice@example.com " +
+                std::string(3000, 'm');
+    r.stack = "at /Users/alice/main.cpp:10\n" + std::string(20000, 's');
+    ccrash.report_crash(r);
+
+    REQUIRE(sent_body.find("alice") == std::string::npos);
+    REQUIRE(sent_body.find("bob") == std::string::npos);
+    REQUIRE(sent_body.find("carol") == std::string::npos);
+    REQUIRE(sent_body.find("eyJhbGci") == std::string::npos);
+    REQUIRE(sent_body.find("example.com") == std::string::npos);
+    REQUIRE(sent_body.find("/Users/<redacted>/app.cpp") != std::string::npos);
+    REQUIRE(sent_body.find("/home/<redacted>/run.sh") != std::string::npos);
+    REQUIRE(sent_body.find("Bearer <redacted>") != std::string::npos);
+    REQUIRE(sent_body.find("<redacted-email>") != std::string::npos);
+
+    const auto parsed = thoon::detail::json::parse(sent_body);
+    const auto msg = parsed.get_string("message");
+    const auto stack = parsed.get_string("stack");
+    REQUIRE(msg.has_value() && msg->size() <= thoon::kMaxCrashMessageBytes);
+    REQUIRE(stack.has_value() && stack->size() <= thoon::kMaxCrashStackBytes);
+  }
+
+  // JSON nesting depth > 64 & number overflow safety (no UB on uint64_t conversion)
+  {
+    const std::string ok_depth = std::string(64, '[') + std::string(64, ']');
+    (void)thoon::detail::json::parse(ok_depth);
+    const std::string too_deep = std::string(65, '[') + std::string(65, ']');
+    REQUIRE_THROWS(thoon::detail::json::parse(too_deep));
+
+    REQUIRE_THROWS(thoon::detail::json::parse(R"({"n":1e309})"));
+    const auto nums = thoon::detail::json::parse(
+        R"({"max":18446744073709551615,"over":18446744073709551616,"huge":1e30,"neg":-1,"frac":1.5})");
+    REQUIRE(nums.get_u64("max") == std::numeric_limits<uint64_t>::max());
+    REQUIRE(!nums.get_u64("over").has_value());
+    REQUIRE(!nums.get_u64("huge").has_value());
+    REQUIRE(!nums.get_u64("neg").has_value());
+    REQUIRE(!nums.get_u64("frac").has_value());
+  }
+
   std::cout << "thoon_cpp_test: ok\n";
   return 0;
 }

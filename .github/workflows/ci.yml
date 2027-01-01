@@ -7,16 +7,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  unix:
+  ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         build_type: [Debug, Release]
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Configure and test (${{ matrix.build_type }})
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
@@ -28,18 +34,56 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined \
             -Iinclude tests/thoon_test.cpp -o /tmp/thoon_cpp_asan
           /tmp/thoon_cpp_asan
-      - name: libcurl header syntax check
-        if: matrix.os == 'ubuntu-latest' && matrix.build_type == 'Debug'
+      - name: libcurl and winsparkle header syntax check
+        if: matrix.build_type == 'Debug'
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
           printf '#include "thoon/curl.hpp"\n' | c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
             -DTHOON_WITH_CURL -Iinclude -x c++ -
+          printf '#include "thoon/winsparkle.hpp"\n' | c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
+            -Iinclude -x c++ -
+      - name: CMake install and find_package(Thoon) consumer test
+        if: matrix.build_type == 'Debug'
+        run: |
+          cmake --install build --prefix /tmp/thoon-install
+          mkdir -p /tmp/thoon-consumer
+          cat <<'EOF' > /tmp/thoon-consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.16)
+          project(thoon_consumer LANGUAGES CXX)
+          find_package(Thoon REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE Thoon::thoon)
+          EOF
+          cat <<'EOF' > /tmp/thoon-consumer/main.cpp
+          #include "thoon/thoon.hpp"
+          int main() { return thoon::is_trusted_url("https://api.thoon.dev") ? 0 : 1; }
+          EOF
+          cmake -S /tmp/thoon-consumer -B /tmp/thoon-consumer/build -DCMAKE_PREFIX_PATH=/tmp/thoon-install
+          cmake --build /tmp/thoon-consumer/build
+          /tmp/thoon-consumer/build/consumer
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure and test (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: |
+        with:
+          persist-credentials: false
+      - name: Configure and test (Release)
+        run: |
           cmake -S . -B build
           cmake --build build --config Release
           ctest --test-dir build -C Release --output-on-failure

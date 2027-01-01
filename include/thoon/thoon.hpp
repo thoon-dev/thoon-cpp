@@ -7,16 +7,24 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,20 +32,51 @@
 #include <variant>
 #include <vector>
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace thoon {
 
 inline constexpr std::string_view kDefaultBaseUrl = "https://api.thoon.dev";
 inline constexpr size_t kMaxRedirects = 5;
 inline constexpr size_t kMaxJsonBytes = 1U << 20;
+inline constexpr size_t kMaxEtagEntries = 64;
+inline constexpr size_t kMaxCrashMessageBytes = 2048;
+inline constexpr size_t kMaxCrashStackBytes = 16384;
 inline constexpr int kDefaultMetadataTimeoutSec = 10;
 inline constexpr int kDefaultTelemetryTimeoutSec = 5;
+
+class Error : public std::runtime_error {
+ public:
+  explicit Error(const std::string& message,
+                 int status = 0,
+                 std::optional<int64_t> retry_after = std::nullopt)
+      : std::runtime_error(message),
+        status_code(status),
+        retry_after_seconds(retry_after) {}
+
+  int status_code = 0;
+  std::optional<int64_t> retry_after_seconds;
+};
+
+namespace detail {
+inline std::optional<int64_t> parse_retry_after(
+    std::string_view raw,
+    std::optional<int64_t> now_epoch_sec = std::nullopt);
+}  // namespace detail
 
 struct HttpRequest {
   std::string method;
   std::string url;
   std::vector<std::pair<std::string, std::string>> headers;
   std::string body;
-  int timeout_seconds = 0;  // 0 means transport default (unbounded for downloads).
+  int timeout_seconds = -1;  // -1 = transport default (10s); 0 = unbounded (downloads); > 0 = explicit timeout.
 };
 
 struct HttpResponse {
@@ -60,6 +99,12 @@ struct HttpResponse {
       if (eq_ci(k, name)) return v;
     }
     return std::nullopt;
+  }
+
+  std::optional<int64_t> retry_after_seconds() const {
+    const auto raw = header("Retry-After");
+    if (!raw) return std::nullopt;
+    return detail::parse_retry_after(*raw);
   }
 };
 
@@ -214,6 +259,233 @@ inline bool eq_ci(std::string_view a, std::string_view b) {
 inline std::string strip_trailing_slash(std::string s) {
   while (!s.empty() && s.back() == '/') s.pop_back();
   return s;
+}
+
+inline std::optional<std::string> first_token_header(const HttpResponse& res,
+                                                     std::string_view name) {
+  const auto raw = res.header(name);
+  if (!raw) return std::nullopt;
+  const auto comma = raw->find(',');
+  std::string tok = trim(comma == std::string::npos ? std::string_view(*raw)
+                                                    : std::string_view(*raw).substr(0, comma));
+  if (tok.empty()) return std::nullopt;
+  return tok;
+}
+
+// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+inline int64_t days_from_civil(int64_t y, unsigned m, unsigned d) noexcept {
+  y -= (m <= 2) ? 1 : 0;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+inline std::optional<unsigned> parse_http_month(std::string_view mon) {
+  static constexpr std::array<std::string_view, 12> kMonths = {
+      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  };
+  for (size_t i = 0; i < kMonths.size(); ++i) {
+    if (eq_ci(mon, kMonths[i])) return static_cast<unsigned>(i + 1);
+  }
+  return std::nullopt;
+}
+
+inline std::optional<int64_t> parse_http_date_epoch(std::string_view s) {
+  // RFC 9110 IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+  // Split into whitespace-separated tokens.
+  std::vector<std::string_view> toks;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    const size_t start = i;
+    while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i > start) toks.push_back(s.substr(start, i - start));
+  }
+  if (toks.size() != 6) return std::nullopt;
+  if (!eq_ci(toks[5], "GMT") && !eq_ci(toks[5], "UTC")) return std::nullopt;
+
+  auto parse_uint = [](std::string_view sv, size_t min_len, size_t max_len) -> std::optional<unsigned> {
+    if (sv.size() < min_len || sv.size() > max_len) return std::nullopt;
+    unsigned v = 0;
+    for (char c : sv) {
+      if (c < '0' || c > '9') return std::nullopt;
+      v = v * 10 + static_cast<unsigned>(c - '0');
+    }
+    return v;
+  };
+
+  const auto day = parse_uint(toks[1], 1, 2);
+  const auto month = parse_http_month(toks[2]);
+  const auto year = parse_uint(toks[3], 4, 4);
+  if (!day || !month || !year || *day < 1 || *day > 31 || *year < 1970) return std::nullopt;
+
+  const std::string_view hms = toks[4];
+  if (hms.size() != 8 || hms[2] != ':' || hms[5] != ':') return std::nullopt;
+  const auto hour = parse_uint(hms.substr(0, 2), 2, 2);
+  const auto min = parse_uint(hms.substr(3, 2), 2, 2);
+  const auto sec = parse_uint(hms.substr(6, 2), 2, 2);
+  if (!hour || !min || !sec || *hour > 23 || *min > 59 || *sec > 60) return std::nullopt;
+
+  const int64_t days = days_from_civil(static_cast<int64_t>(*year), *month, *day);
+  return days * 86400LL + static_cast<int64_t>(*hour) * 3600LL +
+         static_cast<int64_t>(*min) * 60LL + static_cast<int64_t>(*sec);
+}
+
+inline std::optional<int64_t> parse_retry_after(std::string_view raw,
+                                                std::optional<int64_t> now_epoch_sec) {
+  std::string s = trim(raw);
+  if (s.empty()) return std::nullopt;
+
+  // Delta-seconds (RFC 9110 §10.2.3)
+  bool all_digits = true;
+  for (unsigned char c : s) {
+    if (!std::isdigit(c)) {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    int64_t val = 0;
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    for (char c : s) {
+      const int64_t d = static_cast<int64_t>(c - '0');
+      if (val > (kMax - d) / 10) return kMax;
+      val = val * 10 + d;
+    }
+    return val;
+  }
+
+  // HTTP-date (RFC 9110 §5.6.7)
+  const auto target = parse_http_date_epoch(s);
+  if (!target) return std::nullopt;
+  const int64_t now = now_epoch_sec.value_or(
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  const int64_t delta = *target - now;
+  return delta > 0 ? delta : int64_t{0};
+}
+
+inline std::string truncate_utf8(std::string s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return s;
+  size_t cut = max_bytes;
+  // Avoid splitting a multi-byte UTF-8 character.
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+    --cut;
+  }
+  s.resize(cut);
+  return s;
+}
+
+inline std::string scrub_pii(std::string_view input) {
+  auto is_path_sep_or_term = [](unsigned char c) {
+    return c == '/' || c == '\\' || std::isspace(c) || c == '"' || c == '\'' ||
+           c == ':' || c == ';' || c == ',' || c == ')' || c == ']' || c == '}';
+  };
+  auto is_token_char = [](unsigned char c) {
+    return !std::isspace(c) && c != '"' && c != '\'' && c != ',' && c != ';' &&
+           c != ')' && c != ']';
+  };
+  auto is_email_local = [](unsigned char c) {
+    return std::isalnum(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-';
+  };
+  auto is_email_domain = [](unsigned char c) {
+    return std::isalnum(c) || c == '.' || c == '-';
+  };
+
+  std::string out;
+  out.reserve(input.size());
+  size_t i = 0;
+  while (i < input.size()) {
+    // /Users/<user> or /home/<user>
+    if (input.substr(i, 7) == "/Users/" || input.substr(i, 6) == "/home/") {
+      const size_t prefix_len = (input[i + 1] == 'U') ? 7 : 6;
+      const size_t seg_start = i + prefix_len;
+      size_t seg_end = seg_start;
+      while (seg_end < input.size() && !is_path_sep_or_term(static_cast<unsigned char>(input[seg_end]))) {
+        ++seg_end;
+      }
+      if (seg_end > seg_start) {
+        out.append(input.substr(i, prefix_len));
+        out.append("<redacted>");
+        i = seg_end;
+        continue;
+      }
+    }
+
+    // Windows home path: [A-Za-z]:\Users\<user>
+    if (i + 9 <= input.size() &&
+        std::isalpha(static_cast<unsigned char>(input[i])) &&
+        input[i + 1] == ':' && input[i + 2] == '\\' &&
+        eq_ci(input.substr(i + 3, 6), "Users\\")) {
+      const size_t seg_start = i + 9;
+      size_t seg_end = seg_start;
+      while (seg_end < input.size() && !is_path_sep_or_term(static_cast<unsigned char>(input[seg_end]))) {
+        ++seg_end;
+      }
+      if (seg_end > seg_start) {
+        out.append(input.substr(i, 9));
+        out.append("<redacted>");
+        i = seg_end;
+        continue;
+      }
+    }
+
+    // Bearer <token>
+    if (i + 7 <= input.size() && eq_ci(input.substr(i, 6), "Bearer") &&
+        (i == 0 || !std::isalnum(static_cast<unsigned char>(input[i - 1]))) &&
+        (input[i + 6] == ' ' || input[i + 6] == '\t')) {
+      size_t tok_start = i + 6;
+      while (tok_start < input.size() && (input[tok_start] == ' ' || input[tok_start] == '\t')) {
+        ++tok_start;
+      }
+      size_t tok_end = tok_start;
+      while (tok_end < input.size() && is_token_char(static_cast<unsigned char>(input[tok_end]))) {
+        ++tok_end;
+      }
+      if (tok_end > tok_start) {
+        out.append(input.substr(i, tok_start - i));
+        out.append("<redacted>");
+        i = tok_end;
+        continue;
+      }
+    }
+
+    // Email addresses: <local>@<domain>.<tld>
+    if (input[i] == '@' && !out.empty()) {
+      size_t local_start = out.size();
+      while (local_start > 0 && is_email_local(static_cast<unsigned char>(out[local_start - 1]))) {
+        --local_start;
+      }
+      size_t dom_end = i + 1;
+      while (dom_end < input.size() && is_email_domain(static_cast<unsigned char>(input[dom_end]))) {
+        ++dom_end;
+      }
+      const std::string_view domain = input.substr(i + 1, dom_end - (i + 1));
+      const auto last_dot = domain.rfind('.');
+      bool valid_tld = false;
+      if (local_start < out.size() && last_dot != std::string_view::npos &&
+          last_dot > 0 && domain.front() != '.' && domain.size() - last_dot - 1 >= 2) {
+        const std::string_view tld = domain.substr(last_dot + 1);
+        valid_tld = std::all_of(tld.begin(), tld.end(), [](unsigned char c) {
+          return std::isalpha(c) != 0;
+        });
+      }
+      if (valid_tld) {
+        out.resize(local_start);
+        out.append("<redacted-email>");
+        i = dom_end;
+        continue;
+      }
+    }
+
+    out.push_back(input[i]);
+    ++i;
+  }
+  return out;
 }
 
 inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
@@ -432,9 +704,7 @@ inline std::optional<UrlOrigin> parse_origin(std::string_view raw) {
   const auto auth_end = rest.find_first_of("/?#");
   std::string_view auth = (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
   if (auth.empty()) return std::nullopt;
-  if (const auto at = auth.rfind('@'); at != std::string_view::npos) {
-    auth = auth.substr(at + 1);
-  }
+  if (auth.find('@') != std::string_view::npos) return std::nullopt;
   std::string host;
   uint16_t port = 0;
   if (!auth.empty() && auth.front() == '[') {
@@ -526,6 +796,16 @@ inline std::string resolve_redirect_url(std::string_view base, std::string_view 
   const auto path = (auth_end == std::string_view::npos) ? std::string_view("/") : rest.substr(auth_end);
   const auto pq = path.find_first_of("?#");
   const auto clean_path = (pq == std::string_view::npos) ? path : path.substr(0, pq);
+  if (loc.front() == '?') {
+    const auto base_path = clean_path.empty() ? std::string_view("/") : clean_path;
+    return origin + std::string(base_path) + loc;
+  }
+  if (loc.front() == '#') {
+    const auto hash = path.find('#');
+    const auto no_frag = (hash == std::string_view::npos) ? path : path.substr(0, hash);
+    const auto base_path = no_frag.empty() ? std::string_view("/") : no_frag;
+    return origin + std::string(base_path) + loc;
+  }
   const auto slash = clean_path.rfind('/');
   const auto dir = (slash == std::string_view::npos) ? std::string_view("/") : clean_path.substr(0, slash + 1);
   return origin + std::string(dir) + loc;
@@ -564,12 +844,13 @@ struct Value {
   using Array = std::vector<Value>;
   using Object = std::map<std::string, Value>;
 
-  std::variant<std::nullptr_t, bool, double, std::string, Array, Object> data = nullptr;
+  std::variant<std::nullptr_t, bool, uint64_t, double, std::string, Array, Object> data = nullptr;
 
   bool is_null() const { return std::holds_alternative<std::nullptr_t>(data); }
   const std::string* as_string() const { return std::get_if<std::string>(&data); }
   const bool* as_bool() const { return std::get_if<bool>(&data); }
   const double* as_number() const { return std::get_if<double>(&data); }
+  const uint64_t* as_u64() const { return std::get_if<uint64_t>(&data); }
   const Array* as_array() const { return std::get_if<Array>(&data); }
   const Object* as_object() const { return std::get_if<Object>(&data); }
 
@@ -597,8 +878,12 @@ struct Value {
   std::optional<uint64_t> get_u64(const std::string& key) const {
     const auto* v = get(key);
     if (!v) return std::nullopt;
+    if (const auto* u = v->as_u64()) return *u;
     const auto* n = v->as_number();
-    if (!n || *n < 0.0) return std::nullopt;
+    // 0x1p64 == 2^64 == 18446744073709551616.0 (exact in IEEE-754 double).
+    if (!n || !std::isfinite(*n) || *n < 0.0 || *n >= 0x1p64 || std::floor(*n) != *n) {
+      return std::nullopt;
+    }
     return static_cast<uint64_t>(*n);
   }
 };
@@ -719,7 +1004,8 @@ class Parser {
 
   Value parse_number() {
     const size_t start = pos_;
-    if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+    const bool negative = (pos_ < s_.size() && s_[pos_] == '-');
+    if (negative) ++pos_;
     if (pos_ >= s_.size()) throw std::runtime_error("thoon: invalid JSON number");
     if (s_[pos_] == '0') {
       ++pos_;
@@ -728,29 +1014,49 @@ class Parser {
     } else {
       throw std::runtime_error("thoon: invalid JSON number");
     }
+    bool is_float = false;
     if (pos_ < s_.size() && s_[pos_] == '.') {
+      is_float = true;
       ++pos_;
       const size_t frac = pos_;
       while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
       if (pos_ == frac) throw std::runtime_error("thoon: invalid JSON number fraction");
     }
     if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+      is_float = true;
       ++pos_;
       if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
       const size_t exp = pos_;
       while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
       if (pos_ == exp) throw std::runtime_error("thoon: invalid JSON number exponent");
     }
-    const std::string num_str(s_.substr(start, pos_ - start));
-    char* endptr = nullptr;
-    const double val = std::strtod(num_str.c_str(), &endptr);
-    if (endptr != num_str.c_str() + num_str.size()) {
+    const std::string_view raw = s_.substr(start, pos_ - start);
+    if (!negative && !is_float) {
+      uint64_t uval = 0;
+      bool overflow = false;
+      constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+      for (char c : raw) {
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (uval > (kMax - d) / 10) {
+          overflow = true;
+          break;
+        }
+        uval = uval * 10 + d;
+      }
+      if (!overflow) return Value{uval};
+    }
+    std::istringstream iss{std::string(raw)};
+    iss.imbue(std::locale::classic());
+    double val = 0.0;
+    iss >> val;
+    if (!std::isfinite(val) || (iss.fail() && val != 0.0) || !iss.eof()) {
       throw std::runtime_error("thoon: JSON number out of range");
     }
     return Value{val};
   }
 
   Value parse_array(size_t depth) {
+    if (depth > kMaxDepth) throw std::runtime_error("thoon: JSON nesting depth exceeded");
     expect("[");
     skip_ws();
     Value::Array arr;
@@ -775,6 +1081,7 @@ class Parser {
   }
 
   Value parse_object(size_t depth) {
+    if (depth > kMaxDepth) throw std::runtime_error("thoon: JSON nesting depth exceeded");
     expect("{");
     skip_ws();
     Value::Object obj;
@@ -918,9 +1225,92 @@ inline ChangelogPage parse_changelog(std::string_view text) {
   return page;
 }
 
-inline std::atomic<uint64_t>& temp_counter() {
-  static std::atomic<uint64_t> counter{0};
-  return counter;
+inline std::string random_hex_suffix() {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::random_device rd;
+  std::string out;
+  out.reserve(32);
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t v = rd();
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      out.push_back(kHex[(v >> shift) & 0xf]);
+    }
+  }
+  return out;
+}
+
+inline void write_exclusive_temp_file(const std::filesystem::path& parent,
+                                      const std::vector<uint8_t>& bytes,
+                                      std::filesystem::path& created_path) {
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const auto candidate = parent / (".thoon-tmp-" + random_hex_suffix());
+#if defined(_WIN32)
+    const int fd = ::_wopen(candidate.c_str(),
+                            _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
+                            _S_IREAD | _S_IWRITE);
+    if (fd < 0) {
+      if (errno == EEXIST) continue;
+      throw std::runtime_error("thoon: failed to create exclusive temp file");
+    }
+    created_path = candidate;
+    bool closed = false;
+    try {
+      size_t written = 0;
+      while (written < bytes.size()) {
+        const unsigned int chunk = static_cast<unsigned int>(
+            std::min<size_t>(bytes.size() - written, 1U << 20));
+        const int n = ::_write(fd, bytes.data() + written, chunk);
+        if (n < 0) {
+          throw std::runtime_error("thoon: failed to write temp file");
+        }
+        written += static_cast<size_t>(n);
+      }
+      closed = true;
+      if (::_close(fd) != 0) {
+        throw std::runtime_error("thoon: failed to close temp file");
+      }
+      return;
+    } catch (...) {
+      if (!closed) (void)::_close(fd);
+      throw;
+    }
+#else
+    int flags = O_CREAT | O_EXCL | O_WRONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(candidate.c_str(), flags, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST) continue;
+      throw std::runtime_error("thoon: failed to create exclusive temp file");
+    }
+    created_path = candidate;
+    bool closed = false;
+    try {
+      size_t written = 0;
+      while (written < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + written, bytes.size() - written);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          throw std::runtime_error("thoon: failed to write temp file");
+        }
+        written += static_cast<size_t>(n);
+      }
+      closed = true;
+      if (::close(fd) != 0) {
+        throw std::runtime_error("thoon: failed to close temp file");
+      }
+      return;
+    } catch (...) {
+      if (!closed) (void)::close(fd);
+      throw;
+    }
+#endif
+  }
+  throw std::runtime_error("thoon: failed to allocate unique temp file");
 }
 
 }  // namespace detail
@@ -1040,6 +1430,7 @@ class Client {
     if (auto c = detail::trim(opts.component); !c.empty()) url += "&component=" + detail::url_encode(c);
     if (auto os = detail::trim(opts.os_version); !os.empty()) url += "&osVersion=" + detail::url_encode(os);
 
+    const std::string req_url = url;
     HttpRequest req;
     req.method = "GET";
     req.url = std::move(url);
@@ -1050,7 +1441,7 @@ class Client {
     std::string etag = detail::trim(opts.if_none_match);
     if (etag.empty()) {
       std::lock_guard<std::mutex> lock(state_->mu);
-      etag = state_->feed_etag;
+      etag = state_->etags.get(req_url);
     }
     if (!etag.empty()) req.headers.emplace_back("If-None-Match", etag);
 
@@ -1058,7 +1449,11 @@ class Client {
 
     UpdateCheck result;
     result.skew = read_skew(res);
-    const auto resp_etag = res.header("ETag");
+    std::optional<std::string> resp_etag;
+    if (auto raw_etag = res.header("ETag")) {
+      std::string trimmed = detail::trim(*raw_etag);
+      if (!trimmed.empty()) resp_etag = std::move(trimmed);
+    }
 
     if (res.status == 204) {
       result.status = UpdateStatus::UpToDate;
@@ -1066,6 +1461,10 @@ class Client {
     }
     if (res.status == 304) {
       result.status = UpdateStatus::NotModified;
+      if (resp_etag) {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        state_->etags.put(req_url, *resp_etag);
+      }
       result.etag = resp_etag.has_value() ? resp_etag
                                           : (etag.empty() ? std::nullopt : std::optional<std::string>(etag));
       return result;
@@ -1078,15 +1477,18 @@ class Client {
       return result;
     }
     if (res.status < 200 || res.status >= 300) {
-      throw std::runtime_error("thoon: update check failed with HTTP " + std::to_string(res.status));
+      throw Error("thoon: update check failed with HTTP " + std::to_string(res.status),
+                  res.status,
+                  (res.status == 429 || res.status == 503) ? res.retry_after_seconds()
+                                                           : std::nullopt);
     }
     if (res.body.size() > kMaxJsonBytes) {
       throw std::runtime_error("thoon: feed response exceeds 1 MiB limit");
     }
     Release rel = detail::parse_release(res.body);
-    if (resp_etag && !resp_etag->empty()) {
+    if (resp_etag) {
       std::lock_guard<std::mutex> lock(state_->mu);
-      state_->feed_etag = *resp_etag;
+      state_->etags.put(req_url, *resp_etag);
     }
     result.status = UpdateStatus::Available;
     result.etag = resp_etag;
@@ -1110,41 +1512,53 @@ class Client {
     }
     if (auto c = detail::trim(opts.cursor); !c.empty()) add_param("cursor", c);
 
+    const std::string req_url = feed_base("") + "/changelog.json" + query;
     HttpRequest req;
     req.method = "GET";
-    req.url = feed_base("") + "/changelog.json" + query;
+    req.url = req_url;
     req.timeout_seconds = opts_.timeout_seconds;
     add_headers(req, true);
 
     std::string etag = detail::trim(opts.if_none_match);
     if (etag.empty()) {
       std::lock_guard<std::mutex> lock(state_->mu);
-      etag = state_->changelog_etag;
+      etag = state_->etags.get(req_url);
     }
     if (!etag.empty()) req.headers.emplace_back("If-None-Match", etag);
 
     HttpResponse res = execute_with_redirects(std::move(req));
-    const auto resp_etag = res.header("ETag");
+    std::optional<std::string> resp_etag;
+    if (auto raw_etag = res.header("ETag")) {
+      std::string trimmed = detail::trim(*raw_etag);
+      if (!trimmed.empty()) resp_etag = std::move(trimmed);
+    }
 
     if (res.status == 304) {
       ChangelogPage page;
       page.project = opts_.project;
       page.channel = opts_.channel;
       page.not_modified = true;
+      if (resp_etag) {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        state_->etags.put(req_url, *resp_etag);
+      }
       page.etag = resp_etag.has_value() ? resp_etag
                                         : (etag.empty() ? std::nullopt : std::optional<std::string>(etag));
       return page;
     }
     if (res.status != 200) {
-      throw std::runtime_error("thoon: changelog failed with HTTP " + std::to_string(res.status));
+      throw Error("thoon: changelog failed with HTTP " + std::to_string(res.status),
+                  res.status,
+                  (res.status == 429 || res.status == 503) ? res.retry_after_seconds()
+                                                           : std::nullopt);
     }
     if (res.body.size() > kMaxJsonBytes) {
       throw std::runtime_error("thoon: changelog response exceeds 1 MiB limit");
     }
     ChangelogPage page = detail::parse_changelog(res.body);
-    if (resp_etag && !resp_etag->empty()) {
+    if (resp_etag) {
       std::lock_guard<std::mutex> lock(state_->mu);
-      state_->changelog_etag = *resp_etag;
+      state_->etags.put(req_url, *resp_etag);
     }
     page.etag = resp_etag;
     return page;
@@ -1162,7 +1576,10 @@ class Client {
     req.timeout_seconds = 0;
     HttpResponse res = execute_with_redirects(std::move(req));
     if (res.status < 200 || res.status >= 300) {
-      throw std::runtime_error("thoon: download failed with HTTP " + std::to_string(res.status));
+      throw Error("thoon: download failed with HTTP " + std::to_string(res.status),
+                  res.status,
+                  (res.status == 429 || res.status == 503) ? res.retry_after_seconds()
+                                                           : std::nullopt);
     }
     const std::string actual = detail::sha256_hex(res.body);
     if (!detail::eq_ci(actual, expected)) {
@@ -1171,30 +1588,25 @@ class Client {
     return std::vector<uint8_t>(res.body.begin(), res.body.end());
   }
 
-  // Downloads asset to a temp file in target_path's directory, verifies SHA-256,
-  // and atomically renames into target_path. Removes temp file on any error.
+  // Downloads asset to an exclusive randomized temp file in target_path's directory,
+  // verifies SHA-256, and atomically renames into target_path. Removes temp file on any error.
   void download_verified_to_file(const Asset& asset,
                                  const std::filesystem::path& target_path) const {
     const auto bytes = download_verified(asset);
     const auto parent = target_path.has_parent_path() ? target_path.parent_path()
                                                       : std::filesystem::path(".");
-    const auto nonce = detail::temp_counter().fetch_add(1, std::memory_order_relaxed);
-    const auto tmp_path = parent / (".thoon-tmp-" + std::to_string(nonce));
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent);
+    }
+    std::filesystem::path tmp_path;
     try {
-      {
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("thoon: failed to open temp file for download");
-        if (!bytes.empty()) {
-          out.write(reinterpret_cast<const char*>(bytes.data()),
-                    static_cast<std::streamsize>(bytes.size()));
-        }
-        out.flush();
-        if (!out) throw std::runtime_error("thoon: failed to write temp file");
-      }
+      detail::write_exclusive_temp_file(parent, bytes, tmp_path);
       std::filesystem::rename(tmp_path, target_path);
     } catch (...) {
-      std::error_code ec;
-      std::filesystem::remove(tmp_path, ec);
+      if (!tmp_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+      }
       throw;
     }
   }
@@ -1218,17 +1630,7 @@ class Client {
       body += ",\"rebootReason\":\"" + detail::json_escape(reason) + "\"";
     }
     body += "}";
-    const HttpResponse res = post_report("boot-ok", std::move(body));
-    if (res.status == 202 && !res.body.empty()) {
-      try {
-        const auto v = detail::json::parse(res.body);
-        if (v.get_bool("accepted") == false && v.get_string("reason") == "zero_telemetry") {
-          std::lock_guard<std::mutex> lock(state_->mu);
-          state_->telemetry_disabled = true;
-        }
-      } catch (const std::exception&) {
-      }
-    }
+    (void)post_report("boot-ok", std::move(body));
   }
 
   void report_crash(const CrashReport& report) const {
@@ -1236,34 +1638,59 @@ class Client {
       std::lock_guard<std::mutex> lock(state_->mu);
       if (state_->telemetry_disabled) return;
     }
+    const std::string clean_msg =
+        detail::truncate_utf8(detail::scrub_pii(report.message), kMaxCrashMessageBytes);
+    const std::string clean_stack =
+        detail::truncate_utf8(detail::scrub_pii(report.stack), kMaxCrashStackBytes);
     std::string body = "{\"version\":\"" + detail::json_escape(opts_.current_version) +
                        "\",\"channel\":\"" + detail::json_escape(opts_.channel) +
                        "\",\"platform\":\"" + detail::json_escape(opts_.platform) +
                        "\",\"arch\":\"" + detail::json_escape(opts_.arch) +
                        "\",\"errorType\":\"" + detail::json_escape(report.error_type) +
-                       "\",\"message\":\"" + detail::json_escape(report.message) + "\"";
+                       "\",\"message\":\"" + detail::json_escape(clean_msg) + "\"";
     if (!report.signature.empty()) {
       body += ",\"signature\":\"" + detail::json_escape(report.signature) + "\"";
     }
-    if (!report.stack.empty()) {
-      body += ",\"stack\":\"" + detail::json_escape(report.stack) + "\"";
+    if (!clean_stack.empty()) {
+      body += ",\"stack\":\"" + detail::json_escape(clean_stack) + "\"";
     }
     if (!report.format.empty()) {
       body += ",\"format\":\"" + detail::json_escape(report.format) + "\"";
     }
     body += "}";
-    const HttpResponse res = post_report("", std::move(body));
-    if (res.status == 204) {
-      std::lock_guard<std::mutex> lock(state_->mu);
-      state_->telemetry_disabled = true;
-    }
+    (void)post_report("", std::move(body));
   }
 
  private:
+  struct EtagCache {
+    std::map<std::string, std::string> entries;
+    std::vector<std::string> order;
+
+    std::string get(const std::string& url) const {
+      const auto it = entries.find(url);
+      return it == entries.end() ? std::string{} : it->second;
+    }
+
+    void put(const std::string& url, std::string etag) {
+      etag = detail::trim(etag);
+      if (etag.empty()) return;
+      auto it = entries.find(url);
+      if (it != entries.end()) {
+        it->second = std::move(etag);
+        return;
+      }
+      if (entries.size() >= kMaxEtagEntries && !order.empty()) {
+        entries.erase(order.front());
+        order.erase(order.begin());
+      }
+      order.push_back(url);
+      entries.emplace(url, std::move(etag));
+    }
+  };
+
   struct State {
     std::mutex mu;
-    std::string feed_etag;
-    std::string changelog_etag;
+    EtagCache etags;
     bool telemetry_disabled = false;
   };
 
@@ -1278,14 +1705,13 @@ class Client {
   }
 
   static std::optional<Skew> read_skew(const HttpResponse& res) {
-    auto min_ver = res.header("X-Thoon-Min-Version");
-    auto status = res.header("X-Thoon-Skew-Status");
-    auto offered_raw = res.header("X-Thoon-Offered");
+    auto min_ver = detail::first_token_header(res, "X-Thoon-Min-Version");
+    auto status = detail::first_token_header(res, "X-Thoon-Skew-Status");
+    auto offered_raw = detail::first_token_header(res, "X-Thoon-Offered");
     std::optional<bool> offered;
     if (offered_raw) {
-      const std::string t = detail::trim(*offered_raw);
-      if (t == "1") offered = true;
-      else if (t == "0") offered = false;
+      if (*offered_raw == "1") offered = true;
+      else if (*offered_raw == "0") offered = false;
     }
     if (!min_ver && !status && !offered) return std::nullopt;
     return Skew{min_ver.value_or(""), status.value_or(""), offered};
@@ -1309,6 +1735,9 @@ class Client {
       if (!location) return res;
 
       const std::string next_url = detail::resolve_redirect_url(req.url, *location);
+      if (!detail::is_trusted_url(next_url)) {
+        throw std::runtime_error("thoon: redirect blocked (untrusted URL)");
+      }
       const auto cur_origin = detail::parse_origin(req.url);
       const auto next_origin = detail::parse_origin(next_url);
       if (!cur_origin || !next_origin) {
@@ -1351,7 +1780,23 @@ class Client {
     req.body = std::move(body);
     HttpResponse res = execute_with_redirects(std::move(req));
     if (res.status < 200 || res.status >= 300) {
-      throw std::runtime_error("thoon: report failed with HTTP " + std::to_string(res.status));
+      throw Error("thoon: report failed with HTTP " + std::to_string(res.status),
+                  res.status,
+                  (res.status == 429 || res.status == 503) ? res.retry_after_seconds()
+                                                           : std::nullopt);
+    }
+    if (res.status == 204) {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      state_->telemetry_disabled = true;
+    } else if (res.status == 202 && !res.body.empty()) {
+      try {
+        const auto v = detail::json::parse(res.body);
+        if (v.get_bool("accepted") == false && v.get_string("reason") == "zero_telemetry") {
+          std::lock_guard<std::mutex> lock(state_->mu);
+          state_->telemetry_disabled = true;
+        }
+      } catch (const std::exception&) {
+      }
     }
     return res;
   }
