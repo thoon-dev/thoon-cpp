@@ -186,7 +186,13 @@ int main() {
   REQUIRE(seen.back().url.find("since=1.3.0%2Brc%201&limit=10&cursor=cur_1") != std::string::npos);
 
   // Report start with rollback fields & report crash
-  client.report_start({"launch", "1.4.0", "ota_rollback"});
+  {
+    thoon::ReportStartOptions start_opts;
+    start_opts.campaign = "launch";
+    start_opts.rollback_from_version = "1.4.0";
+    start_opts.reboot_reason = "ota_rollback";
+    client.report_start(start_opts);
+  }
   REQUIRE(seen.back().body.find("\"rollbackFromVersion\":\"1.4.0\"") != std::string::npos);
   client.report_crash({"segfault", "boom", "cpp:main:42", "", ""});
 
@@ -701,6 +707,173 @@ int main() {
     REQUIRE(!nums.get_u64("huge").has_value());
     REQUIRE(!nums.get_u64("neg").has_value());
     REQUIRE(!nums.get_u64("frac").has_value());
+  }
+
+  // Wave 3C: distributions, rollback + X-Thoon-Rollback-To header, verify_license,
+  // set_license_key (clears ETag cache), artifact_verifier, InstallSource + plan_update/plan_rollback,
+  // env_option / is_update_check_disabled, enriched ReportStartOptions.
+  {
+    int step = 0;
+    bool allow_artifact = false;
+    std::string last_inm;
+    std::string last_license;
+    std::string last_start_body;
+    thoon::ClientOptions o;
+    o.org = "acme";
+    o.project = "app";
+    o.current_version = "2.0.0";
+    o.license_key = "init-key";
+    o.artifact_verifier = [&](const std::vector<uint8_t>&, const thoon::Asset&) {
+      return allow_artifact;
+    };
+
+    thoon::Client c(o, [&](const thoon::HttpRequest& req) -> thoon::HttpResponse {
+      last_inm.clear();
+      last_license.clear();
+      for (const auto& [k, v] : req.headers) {
+        if (thoon::detail::eq_ci(k, "If-None-Match")) last_inm = v;
+        if (thoon::detail::eq_ci(k, "X-License-Key")) last_license = v;
+      }
+      if (req.url.find("/generic.json") != std::string::npos) {
+        ++step;
+        if (step == 1) {
+          return {200,
+                  {{"ETag", "\"w3-1\""}},
+                  R"({"version":"2.1.0","critical":false,"assets":[],"distributions":[{"ecosystem":"homebrew","packageId":"acme/app","version":"2.1.0","status":"synced","checkedAtMs":1700000000000}],"rollback":{"recommended":true,"fromVersion":"2.1.0","toVersion":"1.9.0","reason":"halted","critical":true}})"};
+        }
+        return {204, {{"X-Thoon-Rollback-To", "1.8.0"}}, ""};
+      }
+      if (req.url.find("/access/verify") != std::string::npos) {
+        if (req.body.find("good-key") != std::string::npos) {
+          return {200,
+                  {},
+                  R"({"valid":true,"accessMode":"licensed","maxPublishedAtMs":999,"subject":"alice"})"};
+        }
+        return {403,
+                {},
+                R"({"valid":false,"accessMode":"denied","error":{"code":"EXPIRED","message":"Expired"}})"};
+      }
+      if (req.url.find("/r/sig") != std::string::npos) {
+        return {200, {}, payload};
+      }
+      if (req.url.find("/boot-ok") != std::string::npos) {
+        last_start_body = req.body;
+        return {202, {}, R"({"accepted":true})"};
+      }
+      return {204, {}, ""};
+    });
+
+    auto r1 = c.check_update();
+    REQUIRE(r1.status == thoon::UpdateStatus::Available);
+    REQUIRE(r1.distributions.size() == 1);
+    REQUIRE(r1.distributions[0].ecosystem == "homebrew");
+    REQUIRE(r1.distributions[0].status == "synced");
+    REQUIRE(r1.rollback.has_value());
+    REQUIRE(r1.rollback->recommended);
+    REQUIRE(r1.rollback->to_version == "1.9.0");
+    REQUIRE(r1.rollback->reason == "halted");
+    REQUIRE(r1.rollback->critical);
+
+    // set_license_key clears ETag cache
+    c.set_license_key("good-key");
+    auto r2 = c.check_update();
+    REQUIRE(last_inm.empty());
+    REQUIRE(last_license == "good-key");
+    REQUIRE(r2.status == thoon::UpdateStatus::UpToDate);
+    REQUIRE(r2.rollback.has_value());
+    REQUIRE(r2.rollback->to_version == "1.8.0");
+    REQUIRE(r2.rollback->from_version == "2.0.0");
+
+    // verify_license
+    auto v_ok = c.verify_license("good-key");
+    REQUIRE(v_ok.valid);
+    REQUIRE(v_ok.access_mode == "licensed");
+    REQUIRE(v_ok.max_published_at_ms == 999);
+    REQUIRE(v_ok.subject == "alice");
+
+    auto v_bad = c.verify_license("bad-key");
+    REQUIRE(!v_bad.valid);
+    REQUIRE(v_bad.access_mode == "denied");
+    REQUIRE(v_bad.error_code == "EXPIRED");
+
+    // artifact_verifier rejects then accepts
+    thoon::Asset sig_asset;
+    sig_asset.id = "sig";
+    sig_asset.sha256 = digest;
+    sig_asset.url = "https://cdn.example.com/r/sig";
+    REQUIRE_THROWS(c.download_verified(sig_asset));
+    allow_artifact = true;
+    const auto verified = c.download_verified(sig_asset);
+    REQUIRE(std::string(verified.begin(), verified.end()) == payload);
+
+    // InstallSource detection & planning guardrails
+    REQUIRE(thoon::detect_install_source("/opt/homebrew/Cellar/app/1.0/bin/app") ==
+            thoon::InstallSource::Homebrew);
+    REQUIRE(thoon::detect_install_source("/opt/homebrew/Caskroom/app/1.0/App.app") ==
+            thoon::InstallSource::HomebrewCask);
+    REQUIRE(thoon::detect_install_source("/nix/store/abc-app/bin/app") == thoon::InstallSource::Nix);
+    REQUIRE(thoon::detect_install_source("/app/bin/my-app") == thoon::InstallSource::Flatpak);
+    REQUIRE(thoon::detect_install_source("/snap/my-app/1/bin/my-app") == thoon::InstallSource::Snap);
+    REQUIRE(thoon::detect_install_source(
+                "C:\\Users\\u\\AppData\\Local\\Microsoft\\WinGet\\Packages\\a\\a.exe") ==
+            thoon::InstallSource::Winget);
+    REQUIRE(thoon::detect_install_source("/opt/my-app/my-app") == thoon::InstallSource::Direct);
+
+    REQUIRE(thoon::is_read_only_pm(thoon::InstallSource::Nix));
+    REQUIRE(thoon::is_read_only_pm(thoon::InstallSource::Flatpak));
+    REQUIRE(!thoon::is_read_only_pm(thoon::InstallSource::Homebrew));
+    REQUIRE(thoon::pm_upgrade_command(thoon::InstallSource::Homebrew, "acme/tap/app") ==
+            "brew upgrade acme/tap/app");
+
+    thoon::UpdatePolicy policy;
+    auto p_synced = thoon::plan_update(r1, thoon::InstallSource::Homebrew, "acme/app", policy);
+    REQUIRE(p_synced.kind == thoon::UpdatePlanKind::PackageManager);
+    REQUIRE(p_synced.available);
+
+    thoon::UpdateCheck lagging_check = r1;
+    lagging_check.release->distributions[0].status = "lagging";
+    auto p_lagging =
+        thoon::plan_update(lagging_check, thoon::InstallSource::Homebrew, "acme/app", policy);
+    REQUIRE(p_lagging.kind == thoon::UpdatePlanKind::PackageManager);
+    REQUIRE(!p_lagging.available);
+
+    thoon::UpdateCheck critical_check = lagging_check;
+    critical_check.release->critical = true;
+    auto p_bypass =
+        thoon::plan_update(critical_check, thoon::InstallSource::Homebrew, "acme/app", policy);
+    REQUIRE(p_bypass.kind == thoon::UpdatePlanKind::SelfUpdate);
+    REQUIRE(p_bypass.bypassed_pm);
+
+    auto p_ro = thoon::plan_update(critical_check, thoon::InstallSource::Nix, "nixpkgs#app", policy);
+    REQUIRE(p_ro.kind == thoon::UpdatePlanKind::PackageManager);
+
+    auto rb_direct = thoon::plan_rollback(r1.rollback, thoon::InstallSource::Direct);
+    REQUIRE(rb_direct.kind == thoon::UpdatePlanKind::Rollback);
+    REQUIRE(rb_direct.to_version == "1.9.0");
+
+    auto rb_ro = thoon::plan_rollback(r1.rollback, thoon::InstallSource::Flatpak, "dev.acme.App");
+    REQUIRE(rb_ro.kind == thoon::UpdatePlanKind::Manual);
+
+    // Enriched ReportStartOptions
+    thoon::ReportStartOptions rs;
+    rs.install_source = "homebrew";
+    rs.packaging_format = "tar.gz";
+    rs.bypassed_pm = true;
+    rs.libc = "glibc";
+    rs.emulated_arch = false;
+    rs.update_duration_ms = 420;
+    c.report_start(rs);
+    REQUIRE(last_start_body.find("\"installSource\":\"homebrew\"") != std::string::npos);
+    REQUIRE(last_start_body.find("\"packagingFormat\":\"tar.gz\"") != std::string::npos);
+    REQUIRE(last_start_body.find("\"bypassedPm\":true") != std::string::npos);
+    REQUIRE(last_start_body.find("\"libc\":\"glibc\"") != std::string::npos);
+    REQUIRE(last_start_body.find("\"emulatedArch\":false") != std::string::npos);
+    REQUIRE(last_start_body.find("\"updateDurationMs\":420") != std::string::npos);
+
+    // Env helpers (smoke test without mutating global env)
+    (void)thoon::env_option("THOON_BASE_URL");
+    (void)thoon::is_update_check_disabled();
+    (void)thoon::resolve_env_options();
   }
 
   std::cout << "thoon_cpp_test: ok\n";

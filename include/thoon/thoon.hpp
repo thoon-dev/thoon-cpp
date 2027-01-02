@@ -111,6 +111,47 @@ struct HttpResponse {
 
 using HttpTransport = std::function<HttpResponse(const HttpRequest&)>;
 
+struct DistributionStatus {
+  std::string ecosystem;
+  std::string package_id;
+  std::optional<std::string> version;
+  std::string status = "unchecked";
+  std::optional<int64_t> checked_at_ms;
+};
+
+struct RollbackDirective {
+  bool recommended = false;
+  std::string from_version;
+  std::string to_version;
+  std::string reason;
+  bool critical = false;
+};
+
+struct LicenseVerifyResult {
+  bool valid = false;
+  std::string access_mode;
+  std::optional<int64_t> max_published_at_ms;
+  std::optional<std::string> subject;
+  std::optional<std::string> error_code;
+  std::optional<std::string> error_message;
+};
+
+struct Asset {
+  std::string id;
+  std::string platform;
+  std::string arch;
+  std::string kind;
+  std::string variant;
+  std::string component;
+  std::string file_name;
+  std::optional<uint64_t> size_bytes;
+  std::string sha256;
+  std::string url;
+};
+
+using ArtifactVerifier =
+    std::function<bool(const std::vector<uint8_t>& bytes, const Asset& asset)>;
+
 struct ClientOptions {
   std::string org;
   std::string project;
@@ -123,6 +164,7 @@ struct ClientOptions {
   std::string base_url = std::string(kDefaultBaseUrl);
   std::string feed_base_url;
   int timeout_seconds = kDefaultMetadataTimeoutSec;
+  ArtifactVerifier artifact_verifier;
 };
 
 struct FeedUrls {
@@ -142,19 +184,6 @@ struct Skew {
   std::optional<bool> offered;
 };
 
-struct Asset {
-  std::string id;
-  std::string platform;
-  std::string arch;
-  std::string kind;
-  std::string variant;
-  std::string component;
-  std::string file_name;
-  std::optional<uint64_t> size_bytes;
-  std::string sha256;
-  std::string url;
-};
-
 struct Release {
   std::optional<std::string> release_id;
   std::string version;
@@ -163,6 +192,8 @@ struct Release {
   std::optional<std::string> published_at;
   bool critical = false;
   std::vector<Asset> assets;
+  std::vector<DistributionStatus> distributions;
+  std::optional<RollbackDirective> rollback;
 };
 
 struct ManualUpdateDetails {
@@ -187,6 +218,8 @@ struct UpdateCheck {
   std::optional<std::string> etag;
   std::optional<Skew> skew;
   std::optional<ManualUpdateDetails> manual_update;
+  std::vector<DistributionStatus> distributions;
+  std::optional<RollbackDirective> rollback;
 };
 
 struct ChangelogOptions {
@@ -219,6 +252,70 @@ struct ReportStartOptions {
   std::string campaign;
   std::string rollback_from_version;
   std::string reboot_reason;
+  std::string install_source;
+  std::string packaging_format;
+  std::optional<bool> bypassed_pm;
+  std::string libc;
+  std::optional<bool> emulated_arch;
+  std::optional<int64_t> update_duration_ms;
+};
+
+struct EnvOptions {
+  std::optional<std::string> base_url;
+  std::optional<std::string> channel;
+  std::optional<std::string> license_key;
+  std::optional<std::string> device_id;
+  std::optional<std::string> campaign;
+  bool no_update_check = false;
+  bool ci = false;
+  bool no_color = false;
+};
+
+enum class InstallSource {
+  Homebrew,
+  HomebrewCask,
+  Winget,
+  Scoop,
+  Chocolatey,
+  Cargo,
+  Apt,
+  Rpm,
+  Aur,
+  Flatpak,
+  Snap,
+  Nix,
+  MacAppStore,
+  MicrosoftStore,
+  AppImage,
+  Direct,
+  Unknown,
+};
+
+struct UpdatePolicy {
+  bool allow_critical_bypass = true;
+  bool prefer_self_update = false;
+  bool require_pm_availability = true;
+};
+
+enum class UpdatePlanKind {
+  None,
+  SelfUpdate,
+  PackageManager,
+  Manual,
+  Rollback,
+};
+
+struct UpdatePlan {
+  UpdatePlanKind kind = UpdatePlanKind::None;
+  InstallSource source = InstallSource::Unknown;
+  std::optional<std::string> version;
+  std::optional<std::string> from_version;
+  std::optional<std::string> to_version;
+  std::optional<std::string> command;
+  bool critical = false;
+  bool bypassed_pm = false;
+  bool available = false;
+  std::string reason;
 };
 
 struct CrashReport {
@@ -1146,6 +1243,18 @@ inline Value parse(std::string_view input) { return Parser(input).parse(); }
 
 }  // namespace json
 
+inline std::optional<RollbackDirective> parse_rollback_directive(const json::Value* val) {
+  if (!val || !val->as_object()) return std::nullopt;
+  if (val->get_bool("recommended") != true) return std::nullopt;
+  const auto from_ver = val->get_string("fromVersion");
+  const auto to_ver = val->get_string("toVersion");
+  if (!from_ver || from_ver->empty() || !to_ver || to_ver->empty()) return std::nullopt;
+  const auto raw_reason = val->get_string("reason").value_or("");
+  if (raw_reason != "halted" && raw_reason != "yanked") return std::nullopt;
+  return RollbackDirective{true, *from_ver, *to_ver, raw_reason,
+                           val->get_bool("critical").value_or(false)};
+}
+
 inline Release parse_release(std::string_view text) {
   const auto root = json::parse(text);
   const auto version = root.get_string("version");
@@ -1179,6 +1288,29 @@ inline Release parse_release(std::string_view text) {
       }
     }
   }
+  if (const auto* dist_val = root.get("distributions")) {
+    if (const auto* arr = dist_val->as_array()) {
+      for (const auto& item : *arr) {
+        const auto eco = item.get_string("ecosystem");
+        const auto pkg = item.get_string("packageId");
+        if (!eco || eco->empty() || !pkg || pkg->empty()) continue;
+        std::optional<int64_t> checked_at_ms;
+        if (const auto u = item.get_u64("checkedAtMs")) {
+          if (*u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            checked_at_ms = static_cast<int64_t>(*u);
+          }
+        }
+        rel.distributions.push_back(DistributionStatus{
+            *eco,
+            *pkg,
+            item.get_string("version"),
+            item.get_string("status").value_or("unchecked"),
+            checked_at_ms,
+        });
+      }
+    }
+  }
+  rel.rollback = parse_rollback_directive(root.get("rollback"));
   return rel;
 }
 
@@ -1345,6 +1477,338 @@ inline std::string default_arch() {
 inline std::string sha256_hex(std::string_view data) { return detail::sha256_hex(data); }
 inline bool is_trusted_url(std::string_view url) { return detail::is_trusted_url(url); }
 
+inline std::optional<std::string> env_option(const char* name) {
+  if (!name || !*name) return std::nullopt;
+  const char* raw = std::getenv(name);
+  if (!raw) return std::nullopt;
+  std::string val = detail::trim(raw);
+  if (val.empty()) return std::nullopt;
+  return val;
+}
+
+inline bool is_env_truthy(const char* name) {
+  const auto val = env_option(name);
+  if (!val) return false;
+  const std::string low = detail::lower(*val);
+  return low == "1" || low == "true" || low == "yes" || low == "on";
+}
+
+inline bool is_update_check_disabled() {
+  return is_env_truthy("THOON_NO_UPDATE_CHECK");
+}
+
+inline EnvOptions resolve_env_options() {
+  EnvOptions out;
+  out.base_url = env_option("THOON_BASE_URL");
+  out.channel = env_option("THOON_CHANNEL");
+  out.license_key = env_option("THOON_LICENSE_KEY");
+  out.device_id = env_option("THOON_DEVICE_ID");
+  out.campaign = env_option("THOON_CAMPAIGN");
+  out.no_update_check = is_update_check_disabled();
+  out.ci = is_env_truthy("CI");
+  const char* no_color = std::getenv("NO_COLOR");
+  out.no_color = (no_color != nullptr && *no_color != '\0');
+  return out;
+}
+
+inline std::string_view install_source_name(InstallSource source) {
+  switch (source) {
+    case InstallSource::Homebrew: return "homebrew";
+    case InstallSource::HomebrewCask: return "homebrew-cask";
+    case InstallSource::Winget: return "winget";
+    case InstallSource::Scoop: return "scoop";
+    case InstallSource::Chocolatey: return "chocolatey";
+    case InstallSource::Cargo: return "cargo";
+    case InstallSource::Apt: return "apt";
+    case InstallSource::Rpm: return "rpm";
+    case InstallSource::Aur: return "aur";
+    case InstallSource::Flatpak: return "flatpak";
+    case InstallSource::Snap: return "snap";
+    case InstallSource::Nix: return "nix";
+    case InstallSource::MacAppStore: return "mac-app-store";
+    case InstallSource::MicrosoftStore: return "microsoft-store";
+    case InstallSource::AppImage: return "appimage";
+    case InstallSource::Direct: return "direct";
+    case InstallSource::Unknown: return "unknown";
+  }
+  return "unknown";
+}
+
+inline bool is_read_only_pm(InstallSource source) {
+  switch (source) {
+    case InstallSource::Nix:
+    case InstallSource::Flatpak:
+    case InstallSource::Snap:
+    case InstallSource::MacAppStore:
+    case InstallSource::MicrosoftStore:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool is_package_manager(InstallSource source) {
+  return source != InstallSource::Direct &&
+         source != InstallSource::AppImage &&
+         source != InstallSource::Unknown;
+}
+
+inline std::optional<std::string> pm_upgrade_command(InstallSource source,
+                                                     std::string_view package_id) {
+  const std::string pkg = detail::trim(package_id);
+  if (pkg.empty()) return std::nullopt;
+  switch (source) {
+    case InstallSource::Homebrew: return "brew upgrade " + pkg;
+    case InstallSource::HomebrewCask: return "brew upgrade --cask " + pkg;
+    case InstallSource::Winget: return "winget upgrade --id " + pkg;
+    case InstallSource::Scoop: return "scoop update " + pkg;
+    case InstallSource::Chocolatey: return "choco upgrade " + pkg + " -y";
+    case InstallSource::Cargo: return "cargo install " + pkg;
+    case InstallSource::Apt: return "sudo apt update && sudo apt install --only-upgrade " + pkg;
+    case InstallSource::Rpm: return "sudo dnf upgrade " + pkg;
+    case InstallSource::Aur: return "yay -S " + pkg;
+    case InstallSource::Flatpak: return "flatpak update " + pkg;
+    case InstallSource::Snap: return "sudo snap refresh " + pkg;
+    case InstallSource::Nix: return "nix profile upgrade " + pkg;
+    case InstallSource::MacAppStore: return "mas upgrade " + pkg;
+    case InstallSource::MicrosoftStore:
+    case InstallSource::AppImage:
+    case InstallSource::Direct:
+    case InstallSource::Unknown:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+inline bool matches_ecosystem(InstallSource source, std::string_view ecosystem) {
+  const std::string eco = detail::lower(detail::trim(ecosystem));
+  switch (source) {
+    case InstallSource::Homebrew:
+    case InstallSource::HomebrewCask:
+      return eco == "homebrew" || eco == "brew" || eco == "homebrew-cask" || eco == "brew-cask";
+    case InstallSource::Winget: return eco == "winget";
+    case InstallSource::Scoop: return eco == "scoop";
+    case InstallSource::Chocolatey: return eco == "chocolatey" || eco == "choco";
+    case InstallSource::Cargo: return eco == "cargo" || eco == "crates.io" || eco == "crates";
+    case InstallSource::Apt: return eco == "apt" || eco == "deb" || eco == "debian" || eco == "ubuntu";
+    case InstallSource::Rpm: return eco == "rpm" || eco == "dnf" || eco == "yum" || eco == "fedora";
+    case InstallSource::Aur: return eco == "aur" || eco == "arch" || eco == "pacman";
+    case InstallSource::Flatpak: return eco == "flatpak";
+    case InstallSource::Snap: return eco == "snap";
+    case InstallSource::Nix: return eco == "nix";
+    case InstallSource::MacAppStore: return eco == "mac-app-store" || eco == "mas" || eco == "appstore";
+    case InstallSource::MicrosoftStore: return eco == "microsoft-store" || eco == "msstore";
+    case InstallSource::AppImage: return eco == "appimage";
+    case InstallSource::Direct: return eco == "direct";
+    case InstallSource::Unknown: return false;
+  }
+  return false;
+}
+
+inline InstallSource detect_install_source(const std::string& exe_path) {
+  if (detail::trim(exe_path).empty()) return InstallSource::Unknown;
+  std::string normalized = exe_path;
+  std::replace(normalized.begin(), normalized.end(), '\\', '/');
+  normalized = detail::lower(std::move(normalized));
+
+  if (normalized.rfind("/nix/store/", 0) == 0 ||
+      normalized.find("/.nix-profile/") != std::string::npos) {
+    return InstallSource::Nix;
+  }
+  if (normalized.rfind("/app/", 0) == 0 && normalized.rfind("/applications/", 0) != 0) {
+    return InstallSource::Flatpak;
+  }
+  if (normalized.rfind("/snap/", 0) == 0) {
+    return InstallSource::Snap;
+  }
+  if (normalized.find("/caskroom/") != std::string::npos) {
+    return InstallSource::HomebrewCask;
+  }
+  if (normalized.find("/cellar/") != std::string::npos ||
+      normalized.find("/homebrew/") != std::string::npos ||
+      normalized.find("/linuxbrew/") != std::string::npos) {
+    return InstallSource::Homebrew;
+  }
+  if (normalized.find("/windowsapps/") != std::string::npos) {
+    return InstallSource::MicrosoftStore;
+  }
+  if (normalized.find("/microsoft/winget/") != std::string::npos) {
+    return InstallSource::Winget;
+  }
+  if (normalized.find("/scoop/apps/") != std::string::npos ||
+      normalized.find("/scoop/shims/") != std::string::npos) {
+    return InstallSource::Scoop;
+  }
+  if (normalized.find("/chocolatey/") != std::string::npos) {
+    return InstallSource::Chocolatey;
+  }
+  if (normalized.find("/.cargo/bin/") != std::string::npos) {
+    return InstallSource::Cargo;
+  }
+  if (normalized.size() >= 9 &&
+      normalized.compare(normalized.size() - 9, 9, ".appimage") == 0) {
+    return InstallSource::AppImage;
+  }
+  if (normalized.find("/contents/_masreceipt/") != std::string::npos) {
+    return InstallSource::MacAppStore;
+  }
+  if (normalized.rfind("/usr/bin/", 0) == 0 || normalized.rfind("/usr/sbin/", 0) == 0) {
+    std::error_code ec;
+    if (std::filesystem::exists("/var/lib/dpkg/status", ec)) return InstallSource::Apt;
+    if (std::filesystem::exists("/var/lib/pacman", ec)) return InstallSource::Aur;
+    if (std::filesystem::exists("/var/lib/rpm", ec)) return InstallSource::Rpm;
+  }
+  return InstallSource::Direct;
+}
+
+namespace detail {
+inline const DistributionStatus* find_distribution(
+    const std::vector<DistributionStatus>& distributions,
+    InstallSource source,
+    std::string_view package_id) {
+  const std::string pkg = trim(package_id);
+  if (!pkg.empty()) {
+    for (const auto& d : distributions) {
+      if (matches_ecosystem(source, d.ecosystem) && eq_ci(d.package_id, pkg)) {
+        return &d;
+      }
+    }
+  }
+  for (const auto& d : distributions) {
+    if (matches_ecosystem(source, d.ecosystem)) {
+      return &d;
+    }
+  }
+  return nullptr;
+}
+
+inline bool is_distribution_available(const DistributionStatus& dist,
+                                      std::string_view target_version) {
+  const std::string st = lower(trim(dist.status));
+  const bool ok = st == "available" || st == "published" || st == "ok" ||
+                  st == "ready" || st == "up_to_date" || st == "synced";
+  if (!ok) return false;
+  return !dist.version.has_value() || trim(*dist.version) == target_version;
+}
+}  // namespace detail
+
+inline UpdatePlan plan_update(const UpdateCheck& check,
+                              InstallSource source,
+                              std::string_view package_id = "",
+                              const UpdatePolicy& policy = {}) {
+  UpdatePlan plan;
+  plan.source = source;
+
+  if (check.status == UpdateStatus::UpToDate || check.status == UpdateStatus::NotModified) {
+    plan.kind = UpdatePlanKind::None;
+    return plan;
+  }
+
+  if (check.status == UpdateStatus::ManualUpdateRequired) {
+    const auto latest = check.manual_update ? check.manual_update->latest_version : std::nullopt;
+    const std::string notes = (check.manual_update && check.manual_update->notes &&
+                               !check.manual_update->notes->empty())
+                                  ? *check.manual_update->notes
+                                  : "";
+    if (is_package_manager(source) && !is_read_only_pm(source) && latest) {
+      if (auto cmd = pm_upgrade_command(source, package_id)) {
+        plan.kind = UpdatePlanKind::PackageManager;
+        plan.version = latest;
+        plan.command = std::move(cmd);
+        plan.available = true;
+        plan.reason = notes.empty() ? "manual update required via package manager" : notes;
+        return plan;
+      }
+    }
+    plan.kind = UpdatePlanKind::Manual;
+    plan.version = latest;
+    plan.reason = notes.empty() ? "manual update required" : notes;
+    return plan;
+  }
+
+  if (!check.release) {
+    plan.kind = UpdatePlanKind::None;
+    return plan;
+  }
+  const auto& rel = *check.release;
+  const auto& dists = !rel.distributions.empty() ? rel.distributions : check.distributions;
+
+  if (is_read_only_pm(source)) {
+    const auto* dist = detail::find_distribution(dists, source, package_id);
+    plan.kind = UpdatePlanKind::PackageManager;
+    plan.version = rel.version;
+    plan.command = pm_upgrade_command(source, package_id);
+    plan.available = (dist == nullptr) || detail::is_distribution_available(*dist, rel.version);
+    plan.reason = std::string(install_source_name(source)) +
+                  " installs are read-only; self-update disabled";
+    return plan;
+  }
+
+  if (!is_package_manager(source) || policy.prefer_self_update) {
+    plan.kind = UpdatePlanKind::SelfUpdate;
+    plan.version = rel.version;
+    plan.critical = rel.critical;
+    plan.bypassed_pm = is_package_manager(source) && policy.prefer_self_update;
+    plan.reason = "direct self-update";
+    return plan;
+  }
+
+  if (rel.critical && policy.allow_critical_bypass) {
+    plan.kind = UpdatePlanKind::SelfUpdate;
+    plan.version = rel.version;
+    plan.critical = true;
+    plan.bypassed_pm = true;
+    plan.reason = "critical release bypassed " + std::string(install_source_name(source)) +
+                  " package manager";
+    return plan;
+  }
+
+  const auto* dist = detail::find_distribution(dists, source, package_id);
+  const bool available = dist ? detail::is_distribution_available(*dist, rel.version)
+                              : !policy.require_pm_availability;
+  plan.kind = UpdatePlanKind::PackageManager;
+  plan.version = rel.version;
+  plan.command = pm_upgrade_command(source, package_id);
+  plan.available = available;
+  plan.reason = available
+                    ? ("update available via " + std::string(install_source_name(source)))
+                    : ("waiting for " + std::string(install_source_name(source)) +
+                       " package to publish " + rel.version);
+  return plan;
+}
+
+inline UpdatePlan plan_rollback(const std::optional<RollbackDirective>& directive,
+                                InstallSource source,
+                                std::string_view package_id = "") {
+  UpdatePlan plan;
+  plan.source = source;
+  if (!directive || !directive->recommended) {
+    plan.kind = UpdatePlanKind::None;
+    return plan;
+  }
+  if (is_read_only_pm(source)) {
+    const auto cmd = pm_upgrade_command(source, package_id);
+    plan.kind = UpdatePlanKind::Manual;
+    plan.version = directive->to_version;
+    plan.to_version = directive->to_version;
+    plan.reason = std::string(install_source_name(source)) +
+                  " is read-only; roll back manually to " + directive->to_version +
+                  " (" + directive->reason + ")" +
+                  (cmd ? (" via `" + *cmd + "`") : "");
+    return plan;
+  }
+  plan.kind = UpdatePlanKind::Rollback;
+  plan.from_version = directive->from_version;
+  plan.to_version = directive->to_version;
+  plan.version = directive->to_version;
+  plan.critical = directive->critical;
+  plan.reason = directive->reason;
+  if (is_package_manager(source)) {
+    plan.command = pm_upgrade_command(source, package_id);
+  }
+  return plan;
+}
+
 inline std::optional<Asset> select_asset(const std::vector<Asset>& assets,
                                          std::string_view platform,
                                          std::string_view arch) {
@@ -1406,9 +1870,78 @@ class Client {
                                             : detail::normalize_platform(opts_.platform);
     opts_.arch = opts_.arch.empty() ? default_arch() : detail::normalize_arch(opts_.arch);
     if (opts_.timeout_seconds <= 0) opts_.timeout_seconds = kDefaultMetadataTimeoutSec;
+    state_->license_key = detail::trim(opts_.license_key);
   }
 
   const ClientOptions& options() const { return opts_; }
+
+  void set_license_key(std::optional<std::string> key) {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    state_->license_key = key ? detail::trim(*key) : std::string{};
+    state_->etags.entries.clear();
+    state_->etags.order.clear();
+  }
+
+  LicenseVerifyResult verify_license(std::optional<std::string> key = std::nullopt) const {
+    std::string effective_key;
+    if (key.has_value()) {
+      effective_key = detail::trim(*key);
+    } else {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      effective_key = state_->license_key;
+    }
+
+    HttpRequest req;
+    req.method = "POST";
+    req.url = project_feed_root() + "/access/verify";
+    req.timeout_seconds = opts_.timeout_seconds;
+    add_headers(req, false);
+    if (!effective_key.empty()) {
+      req.headers.emplace_back("X-License-Key", effective_key);
+    }
+    req.headers.emplace_back("Content-Type", "application/json");
+    req.body = "{\"key\":\"" + detail::json_escape(effective_key) + "\"}";
+
+    HttpResponse res = execute_with_redirects(std::move(req));
+    if (res.status != 200 && res.status != 401 && res.status != 403 &&
+        (res.status < 200 || res.status >= 300)) {
+      throw Error("thoon: license verification failed with HTTP " + std::to_string(res.status),
+                  res.status,
+                  (res.status == 429 || res.status == 503) ? res.retry_after_seconds()
+                                                           : std::nullopt);
+    }
+    if (res.body.size() > kMaxJsonBytes) {
+      throw std::runtime_error("thoon: license verification response exceeds 1 MiB limit");
+    }
+
+    const bool ok = res.status >= 200 && res.status < 300;
+    LicenseVerifyResult out;
+    try {
+      const auto root = detail::json::parse(res.body);
+      out.valid = root.get_bool("valid").value_or(false);
+      out.access_mode = root.get_string("accessMode").value_or(ok ? "unknown" : "denied");
+      if (const auto u = root.get_u64("maxPublishedAtMs")) {
+        if (*u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          out.max_published_at_ms = static_cast<int64_t>(*u);
+        }
+      }
+      out.subject = root.get_string("subject");
+      if (const auto* err = root.get("error")) {
+        out.error_code = err->get_string("code");
+        out.error_message = err->get_string("message");
+      }
+      return out;
+    } catch (const std::exception&) {
+      if (!ok) {
+        out.valid = false;
+        out.access_mode = "denied";
+        out.error_code = "HTTP_" + std::to_string(res.status);
+        out.error_message = "License verification answered " + std::to_string(res.status);
+        return out;
+      }
+      throw;
+    }
+  }
 
   FeedUrls urls(std::string_view channel = "") const {
     const std::string base = feed_base(channel);
@@ -1452,6 +1985,7 @@ class Client {
 
     UpdateCheck result;
     result.skew = read_skew(res);
+    result.rollback = read_rollback_header(res);
     std::optional<std::string> resp_etag;
     if (auto raw_etag = res.header("ETag")) {
       std::string trimmed = detail::trim(*raw_etag);
@@ -1489,6 +2023,12 @@ class Client {
       throw std::runtime_error("thoon: feed response exceeds 1 MiB limit");
     }
     Release rel = detail::parse_release(res.body);
+    if (!rel.rollback && result.rollback) {
+      rel.rollback = result.rollback;
+    } else if (rel.rollback) {
+      result.rollback = rel.rollback;
+    }
+    result.distributions = rel.distributions;
     if (resp_etag) {
       std::lock_guard<std::mutex> lock(state_->mu);
       state_->etags.put(req_url, *resp_etag);
@@ -1588,7 +2128,11 @@ class Client {
     if (!detail::eq_ci(actual, expected)) {
       throw std::runtime_error("thoon: sha256 mismatch: expected " + expected + ", got " + actual);
     }
-    return std::vector<uint8_t>(res.body.begin(), res.body.end());
+    std::vector<uint8_t> bytes(res.body.begin(), res.body.end());
+    if (opts_.artifact_verifier && !opts_.artifact_verifier(bytes, asset)) {
+      throw std::runtime_error("thoon: artifact verification rejected asset");
+    }
+    return bytes;
   }
 
   // Downloads asset to an exclusive randomized temp file in target_path's directory,
@@ -1631,6 +2175,26 @@ class Client {
     }
     if (auto reason = detail::trim(opts.reboot_reason); !reason.empty()) {
       body += ",\"rebootReason\":\"" + detail::json_escape(reason) + "\"";
+    }
+    if (auto src = detail::trim(opts.install_source); !src.empty()) {
+      body += ",\"installSource\":\"" + detail::json_escape(src) + "\"";
+    }
+    if (auto fmt = detail::trim(opts.packaging_format); !fmt.empty()) {
+      body += ",\"packagingFormat\":\"" + detail::json_escape(fmt) + "\"";
+    }
+    if (opts.bypassed_pm.has_value()) {
+      body += ",\"bypassedPm\":";
+      body += (*opts.bypassed_pm ? "true" : "false");
+    }
+    if (auto libc = detail::trim(opts.libc); !libc.empty()) {
+      body += ",\"libc\":\"" + detail::json_escape(libc) + "\"";
+    }
+    if (opts.emulated_arch.has_value()) {
+      body += ",\"emulatedArch\":";
+      body += (*opts.emulated_arch ? "true" : "false");
+    }
+    if (opts.update_duration_ms.has_value()) {
+      body += ",\"updateDurationMs\":" + std::to_string(*opts.update_duration_ms);
     }
     body += "}";
     (void)post_report("boot-ok", std::move(body));
@@ -1694,17 +2258,28 @@ class Client {
   struct State {
     std::mutex mu;
     EtagCache etags;
+    std::string license_key;
     bool telemetry_disabled = false;
   };
+
+  std::string project_feed_root() const {
+    if (!opts_.feed_base_url.empty()) {
+      return opts_.feed_base_url;
+    }
+    return opts_.base_url + "/u/" + detail::url_encode(opts_.org) + "/" +
+           detail::url_encode(opts_.project);
+  }
 
   std::string feed_base(std::string_view channel) const {
     const std::string ch_trimmed = detail::trim(channel);
     const std::string_view ch = ch_trimmed.empty() ? std::string_view(opts_.channel) : ch_trimmed;
-    if (!opts_.feed_base_url.empty()) {
-      return opts_.feed_base_url + "/ch/" + detail::url_encode(ch);
-    }
-    return opts_.base_url + "/u/" + detail::url_encode(opts_.org) + "/" +
-           detail::url_encode(opts_.project) + "/ch/" + detail::url_encode(ch);
+    return project_feed_root() + "/ch/" + detail::url_encode(ch);
+  }
+
+  std::optional<RollbackDirective> read_rollback_header(const HttpResponse& res) const {
+    auto to_ver = detail::first_token_header(res, "X-Thoon-Rollback-To");
+    if (!to_ver) return std::nullopt;
+    return RollbackDirective{true, opts_.current_version, *to_ver, "halted", false};
   }
 
   static std::optional<Skew> read_skew(const HttpResponse& res) {
@@ -1722,8 +2297,13 @@ class Client {
 
   void add_headers(HttpRequest& req, bool include_license) const {
     if (!opts_.device_id.empty()) req.headers.emplace_back("X-Device-Id", opts_.device_id);
-    if (include_license && !opts_.license_key.empty()) {
-      req.headers.emplace_back("X-License-Key", opts_.license_key);
+    if (include_license) {
+      std::string key;
+      {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        key = state_->license_key;
+      }
+      if (!key.empty()) req.headers.emplace_back("X-License-Key", std::move(key));
     }
   }
 
